@@ -238,7 +238,7 @@ async def test_a_runner_that_is_busy_leaves_it_for_the_next_look(bridge, fake_re
         [],
         {"sdk": "yes"},
         {},
-        {"sdk": True, "enabled": "tt_um_factory_test", "mode": "ASIC_RP_CONTROL", "clock_was": 10},  # no pin lists
+        {"sdk": True, "enabled": "tt_um_factory_test", "mode": "ASIC_RP_CONTROL", "clock_was": 10, "acted": True},
     ],
 )
 def test_a_reply_that_is_not_one_is_an_error(reply):
@@ -251,8 +251,7 @@ async def test_the_health_endpoint_says_what_the_safe_start_did(bridge, fake_rep
     app["safe"] = safe.SafeStart(app)
     client = await aiohttp_client(app)
     body = await (await client.get("/health")).json()
-    assert body["safe_start"] == {"state": "waiting", "looked_s_ago": None, "looked_after": None,
-                                  "used_since_look": None}
+    assert body["safe_start"] == {"state": "waiting", "looked_s_ago": None, "used_since_look": None}
 
 
 async def test_ui_in_is_never_driven_high_and_ui_in0_is_driven_first(bridge, fake_repl, tmp_path, settled):
@@ -282,11 +281,12 @@ async def test_a_retry_after_a_failure_finishes_what_the_failed_try_began(bridge
     assert tt.ui_in.value == 0 and driven(tt) == list(range(8)) and start._retry is None
 
 
-def test_only_a_retry_acts_on_a_factory_test_that_is_not_clocked():
-    assert "and (_fo_r['clock_was'] or False)" in safe.safe_code(False)
-    assert "and (_fo_r['clock_was'] or True)" in safe.safe_code(True)
-    left = {"sdk": True, "enabled": "tt_um_factory_test", "mode": "ASIC_RP_CONTROL", "clock_was": 0}
-    assert safe.outcome(left).startswith("left: the factory test is not being clocked")
+def test_the_reply_says_already_safe_when_clock_ui_in_and_uio_oe_are_all_0():
+    left = {"sdk": True, "enabled": "tt_um_factory_test", "mode": "ASIC_RP_CONTROL", "clock_was": 0,
+            "ui_in_was": 0, "uio_oe_was": 0}  # fmt: skip
+    assert safe.outcome(left).startswith("left: already safe")
+    assert safe.outcome({**left, "ui_in_was": 1}).startswith("left: the factory test is not being clocked")
+    assert safe.outcome({**left, "ui_in_was": 1}, visit=True).startswith("left: clock 0 Hz and ui_in 1 are not")
 
 
 GPIO_OE_LINE = "        _fo_oe = machine.mem32[0xd0000020]\n"
@@ -315,31 +315,24 @@ def test_safe_code_uses_the_expression():
     assert "mem32[0xd0000020]" not in code
 
 
-def test_safe_code_structure_unchanged():
-    before = (Path(__file__).parent / "data" / "safe_code_before_ag.txt").read_text().splitlines(keepends=True)
-    after = safe.safe_code(False).splitlines(keepends=True)
-    assert before.count(GPIO_OE_LINE) == 1 and before[-1] == "print(json.dumps(_fo_r))\n"
-    # the expression for the chip, and the reply under a prefix, in one write (the monitor's lines are not in it)
-    expected = [GPIO_OE_EXPR_LINE if line == GPIO_OE_LINE else line for line in before]
-    expected[-1] = "print('safe=' + json.dumps(_fo_r) + '\\n', end='')\n"
-    assert expected == after
-
-
 def test_an_rp2350_reply_whose_driven_pins_are_the_ones_made_outputs_is_set():
     reply = {
-        "sdk": True, "enabled": idle.SDK_START_DESIGN, "mode": safe.SDK_MODE, "clock_was": 10,
+        "sdk": True, "enabled": idle.SDK_START_DESIGN, "mode": safe.SDK_MODE, "clock_was": 10, "acted": True,
         "held": [], "driven": list(range(8)), "clock": 0, "ui_in": 0, "uio_oe": 0,
         "ui_in_was": 1, "uio_oe_was": 0x0F,
     }  # fmt: skip
     assert safe.outcome(reply).startswith("set: ")
 
 
-@pytest.mark.parametrize("retry", [False, True])
-def test_safe_code_byte_identical(retry):
-    """SAFE_CODE builds its contention guard with designs.ui_in_guard; the text sent to the board is what it was."""
-    snapshot = Path(__file__).parent / "data" / f"safe_code_retry_{str(retry).lower()}.txt"
-    assert safe.safe_code(retry) == snapshot.read_text()
-    assert designs.ui_in_guard(12, "_fo_r['held']") in safe.safe_code(retry)
+@pytest.mark.parametrize("visit", [False, True])
+def test_safe_code_byte_identical(visit):
+    """The text sent to the board is what the snapshot says; it has one flag and nothing else left to fill in."""
+    snapshot = Path(__file__).parent / "data" / f"safe_code_visit_{str(visit).lower()}.txt"
+    code = safe.safe_code(visit)
+    assert code == snapshot.read_text()
+    assert designs.ui_in_guard(16, "_fo_r['held']") in code
+    assert "__" not in code.replace("__name__", "")  # no placeholder survives
+    assert f"if '_fo_mid' in globals() or (_fo_at if {visit} else _fo_r['clock_was']):" in code
 
 
 # -- one more look after each visit (issue 31): a soft reset by a visitor undoes the safe state without closing the
@@ -374,7 +367,7 @@ async def test_a_visitor_who_soft_resets_the_board_and_leaves_has_it_made_safe_a
     assert (await start.step()) == SET.format(read=1, oe=0)
     assert (tt.clock_hz, tt.ui_in.value, driven(tt)) == (0, 0, list(range(8)))
     health = start.health()
-    assert health["state"].startswith("set: ") and health["looked_after"] == "visit"
+    assert health["state"].startswith("set: ")
     assert health["used_since_look"] is False and 0 <= health["looked_s_ago"] < 5
 
 
@@ -386,7 +379,6 @@ async def test_a_project_a_visitor_selected_is_left_alone(bridge, fake_repl, tmp
     a_visit(app)
     assert await start.step() == "left: tt_um_visitors is enabled"
     assert (tt.ui_in.value, tt.clock_hz) == (5, 1000)
-    assert start.health()["looked_after"] == "visit"
 
 
 async def test_a_mode_a_visitor_chose_is_left_alone(bridge, fake_repl, tmp_path, settled):
@@ -478,7 +470,7 @@ async def test_an_exchange_that_fails_after_a_visit_is_said_and_tried_again_late
         for _ in range(3):
             assert (await start.step()).startswith("failed: ")
         assert bytes(fake_repl.transcript) == said  # not polled
-    assert start.health()["looked_after"] == "visit" and start.health()["used_since_look"] is False
+    assert start.health()["used_since_look"] is False
     start._retry = (start._retry[0], 0.0, start._retry[2])  # FAILED_WAIT has passed
     assert (await start.step()).startswith("set: ") and fake_repl.tt.clock_hz == 0
     assert start.health()["used_since_look"] is False
@@ -599,12 +591,6 @@ async def test_a_config_that_cannot_be_read_leaves_the_board_alone_and_says_why(
     assert fake_repl.tt.clock_hz == 10
 
 
-def test_the_visit_code_differs_from_the_opening_code_only_in_the_start_values():
-    opening, visit = safe.safe_code(False), safe.safe_code(False, visit=True)
-    assert opening != visit and "user_config" not in opening and "at_start" in visit
-    assert safe.safe_code(True, visit=True) == safe.safe_code(True)  # a retry acts on what its failed try left
-
-
 # the Commander's monitor of uo_out: a timer on the board that prints `tt.uo_out=N` lines at any moment
 @pytest.mark.parametrize("where", ["in_stdout", "in_stderr"])
 async def test_a_busy_monitor_does_not_hide_the_reply(bridge, fake_repl, tmp_path, settled, where):
@@ -618,7 +604,7 @@ async def test_a_busy_monitor_does_not_hide_the_reply(bridge, fake_repl, tmp_pat
         assert state.startswith("failed: REPL task failed") and start._retry[1] - time.monotonic() <= safe.SOON
         assert fake_repl.tt.clock_hz == 0  # the board was made safe all the same
         start._retry = (start._retry[0], 0.0, start._retry[2])
-        assert (await start.step()).startswith("set: ")
+        assert (await start.step()).startswith("left: already safe")
 
 
 async def test_a_line_ahead_of_ok_is_tried_again_soon_a_few_times_not_after_ten_minutes(
@@ -635,7 +621,7 @@ async def test_a_line_ahead_of_ok_is_tried_again_soon_a_few_times_not_after_ten_
     assert start._retry[1] - time.monotonic() > safe.SOON  # now the long wait
     fake_repl.monitor["before_ok"] = 0
     start._retry = (start._retry[0], 0.0, start._retry[2])
-    assert (await start.step()).startswith("set: ")  # and a good reply ends it
+    assert (await start.step()).startswith("left: already safe")  # and a good reply ends it
 
 
 async def test_a_failure_that_is_not_a_busy_monitor_waits_the_long_time_at_once(
@@ -649,37 +635,107 @@ async def test_a_failure_that_is_not_a_busy_monitor_waits_the_long_time_at_once(
     assert start._retry[1] - time.monotonic() > safe.SOON
 
 
-# S3: the retry's licence to act on a factory test that is not clocked ends when somebody uses the board
-async def test_the_retry_after_a_failure_acts_on_an_unclocked_factory_test_only_if_nobody_used_the_board(
-    bridge, fake_repl, tmp_path, settled, monkeypatch
-):
+# R1: one rule: a look acts at the SDK's start values, or when an earlier look's flag is on the board
+async def test_a_retry_after_a_failed_look_keeps_the_start_value_rule(bridge, fake_repl, tmp_path, settled):
     app, start = await made_safe_once(bridge, fake_repl, tmp_path)
-    chip_sdk_started(fake_repl)
+    visitors_choice(fake_repl)  # 1 MHz, ui_in 0x81
     a_visit(app)
-    with monkeypatch.context() as m:
-        m.setattr(type(fake_repl.tt), "clock_project_stop", lambda self: None)
-        assert (await start.step()).startswith("failed: ")
-    tt = fake_repl.tt
-    tt.clock_hz, tt.ui_in.value = 0, 1  # the failed try stopped the clock; then somebody used the board, stopped it
-    a_visit(app)  # and left
-    start._retry = (start._retry[0], 0.0, start._retry[2])
+    fake_repl.monitor["before_ok"] = 1  # one monitor line ahead of OK: the exchange fails
+    assert (await start.step()).startswith("failed: REPL protocol mismatch")
+    start._retry = (start._retry[0], 0.0, start._retry[2])  # the soon wait has passed
     state = await start.step()
-    assert state.startswith("left: clock 0 Hz and ui_in 1 are not the SDK's start values"), state
-    assert tt.ui_in.value == 1  # not touched: no licence any more
+    assert state.startswith("left: clock 1000000 Hz and ui_in 129 are not the SDK's start values"), state
+    tt = fake_repl.tt
+    assert (tt.clock_hz, tt.ui_in.value) == (1_000_000, 0x81)  # a visitor's, not stopped, not driven to 0
 
 
-async def test_the_retry_keeps_its_licence_when_nobody_used_the_board(
-    bridge, fake_repl, tmp_path, settled, monkeypatch
-):
+async def test_a_retry_after_a_failed_look_that_made_the_board_safe_finds_it_so(bridge, fake_repl, tmp_path, settled):
     app, start = await made_safe_once(bridge, fake_repl, tmp_path)
     chip_sdk_started(fake_repl)
     a_visit(app)
-    with monkeypatch.context() as m:
-        m.setattr(type(fake_repl.tt), "clock_project_stop", lambda self: None)
-        assert (await start.step()).startswith("failed: ")
-    fake_repl.tt.clock_hz = 0  # what the failed try left
+    fake_repl.monitor["before_ok"] = 1
+    assert (await start.step()).startswith("failed: REPL protocol mismatch")
+    assert fake_repl.tt.clock_hz == 0  # the board did it; only its reply was lost
     start._retry = (start._retry[0], 0.0, start._retry[2])
-    assert (await start.step()).startswith("set: ")
+    assert (await start.step()).startswith("left: already safe")
+
+
+@pytest.mark.parametrize("looks", ["opening", "visit"])
+async def test_a_look_whose_end_was_not_safe_is_finished_by_the_next_look(
+    bridge, fake_repl, tmp_path, settled, looks
+):
+    """The flag on the board: the failed try stopped the clock itself, so the retry is not 'not the start state'."""
+    if looks == "visit":
+        app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+        chip_sdk_started(fake_repl)
+        a_visit(app)
+    else:
+        chip_sdk_started(fake_repl)
+        start = safe.SafeStart(an_app(bridge, tmp_path, lambda: IS_OTHER))
+    fake_repl.tt.released_by_the_boot_check()
+    fake_repl.tt.dip_on = {0}  # ui_in[0] held high: not a safe state, so the board keeps its flag
+    assert (await start.step()).startswith("failed: the board did not take the safe state")
+    assert fake_repl.tt.clock_hz == 0 and "_fo_mid" in fake_repl._globals
+    fake_repl.tt.dip_on = set()
+    start._retry = (start._retry[0], 0.0, start._retry[2])
+    assert (await start.step()).startswith("set: ") and "_fo_mid" not in fake_repl._globals
+
+
+async def test_a_soft_reset_clears_the_flag(bridge, fake_repl, tmp_path, settled):
+    chip_sdk_started(fake_repl)
+    fake_repl._globals["_fo_mid"] = True
+    fake_repl.soft_reset()
+    assert "_fo_mid" not in fake_repl._globals
+
+
+# R2: after a failed opening look, a visitor's choice is looked at as after a visit
+async def test_after_a_failed_opening_look_a_later_visitor_gets_the_visit_rule_and_the_quiet_time(
+    bridge, fake_repl, tmp_path, settled, monkeypatch
+):
+    chip_sdk_started(fake_repl)
+    app = an_app(bridge, tmp_path, lambda: IS_OTHER)
+    start = safe.SafeStart(app)
+    real = app["repl"].exec
+
+    async def broken(*args, **kwargs):
+        raise ReplError("no good")
+
+    monkeypatch.setattr(app["repl"], "exec", broken)
+    assert (await start.step()).startswith("failed: ")
+    monkeypatch.setattr(app["repl"], "exec", real)
+    visitors_choice(fake_repl)  # the visitor selects the factory test with a clock and inputs of their own
+    app["activity"].touch()  # ...and is still there: not looked at before the quiet time
+    said = bytes(fake_repl.transcript)
+    await start.step()
+    assert bytes(fake_repl.transcript) == said
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1  # they have left
+    state = await start.step()
+    assert state.startswith("left: clock 1000000 Hz and ui_in 129 are not the SDK's start values"), state
+    assert (fake_repl.tt.clock_hz, fake_repl.tt.ui_in.value) == (1_000_000, 0x81)
+
+
+# R3: only the ui_in pins the chip drives are compared
+async def test_a_pin_held_high_by_a_dip_switch_does_not_make_the_start_state_a_visitors_choice(
+    bridge, fake_repl, tmp_path, settled
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    tt = fake_repl.tt
+    pin = tt.ui_pin(4)
+    pin.mode = PIN_IN  # the SDK leaves a pin that is held high an input
+    tt.dip_on = {4}
+    assert tt.ui_in.value == 17  # reads 17 instead of 1
+    a_visit(app)
+    assert (await start.step()).startswith("set: "), start.state
+    assert tt.clock_hz == 0
+
+
+async def test_a_driven_pin_that_differs_is_still_a_visitors_choice(bridge, fake_repl, tmp_path, settled):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    fake_repl.tt.ui_in.value = 0x11  # pin 4 driven high by the visitor
+    a_visit(app)
+    assert (await start.step()).startswith("left: clock 10 Hz and ui_in 17 are not the SDK's start values")
 
 
 # S4: used_since_look
@@ -706,7 +762,6 @@ async def test_used_since_look_is_true_while_a_client_is_connected_and_after_it_
     app["websockets"].add(client)
     assert start.health()["used_since_look"] is True  # connected: whatever it does, nothing is known to hold
     app["websockets"].discard(client)
-    assert start.health()["used_since_look"] is False  # connecting and leaving without any use is no use
     app["activity"].touch()
     assert start.health()["used_since_look"] is True
 
@@ -728,6 +783,7 @@ async def test_a_visitor_who_comes_during_the_look_is_looked_at_after_leaving(
         m.setattr(app["repl"], "exec", exec_)
         assert (await start.step()).startswith("set: ")
     assert start.health()["used_since_look"] is True
+    assert start._visit != app["activity"].last  # R4: the stamp is the one from before the look
     chip_sdk_started(fake_repl)  # and that visitor soft-reset it
     app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1
     assert (await start.step()).startswith("set: ") and fake_repl.tt.clock_hz == 0
@@ -747,14 +803,6 @@ async def test_the_visit_look_waits_the_idle_displays_quiet_time(bridge, fake_re
     assert (await start.step()).startswith("set: ")
 
 
-async def test_looked_after_says_opening_for_the_start_up_look(bridge, fake_repl, tmp_path, settled):
-    chip_sdk_started(fake_repl)
-    start = safe.SafeStart(an_app(bridge, tmp_path, lambda: IS_OTHER))
-    assert start.health()["looked_after"] is None
-    assert (await start.step()).startswith("set: ")
-    assert start.health()["looked_after"] == "opening" and start.health()["looked_s_ago"] == 0
-
-
 @pytest.mark.parametrize("failure", ["error", "timeout"])
 async def test_a_look_that_failed_is_still_a_look_and_says_when(
     bridge, fake_repl, tmp_path, settled, monkeypatch, failure
@@ -769,5 +817,17 @@ async def test_a_look_that_failed_is_still_a_look_and_says_when(
     monkeypatch.setattr(app["repl"], "exec", broken)
     assert (await start.step()).startswith("failed: ")
     health = start.health()
-    assert health["looked_s_ago"] == 0 and health["looked_after"] == "opening"
+    assert health["looked_s_ago"] == 0
     assert health["used_since_look"] is False
+
+
+async def test_the_soon_count_starts_again_when_the_board_is_opened_again(bridge, fake_repl, tmp_path, settled):
+    chip_sdk_started(fake_repl)
+    fake_repl.monitor["before_ok"] = 100
+    start = safe.SafeStart(an_app(bridge, tmp_path, lambda: IS_OTHER))
+    for _ in range(safe.SOON_TRIES):
+        assert (await start.step()).startswith("failed: REPL protocol mismatch")
+        start._retry = (start._retry[0], 0.0, start._retry[2])
+    bridge.opens += 1  # the board came back
+    assert (await start.step()).startswith("failed: REPL protocol mismatch")
+    assert start._retry[1] - time.monotonic() <= safe.SOON  # a soon wait again, not the long one

@@ -18,8 +18,8 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   "vid_pid": str|null, "usb_serial": str|null, "chip": str|null},
   "kind": "fpga"|"other"|"unknown", "kind_reason": str, "clients": int,
   "idle_display": {"design": str, "state": str}|null,
-  "safe_start": {"state": str, "looked_s_ago": int|null, "looked_after": "opening"|"visit"|null,
-  "used_since_look": bool}|null,
+  "safe_start": {"state": str, "looked_s_ago": int|null,
+  "used_since_look": bool|null}|null,
   "uptime_s": int, "version": str}`. `vid_pid` is the board's USB
   `idVendor:idProduct` and `usb_serial` its USB serial number (the value on
   the board's label), both read from sysfs (`null` if the device is not a USB
@@ -264,26 +264,35 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   or a visitor that soft-resets the board, which does not close the USB device:
   hence the look after each visit; use directly on the Pi, with mpremote or the
   serial device, does not pass through the daemon and is not seen). After a visit the
-  board is changed only when its clock and `ui_in` are exactly what the SDK itself
-  sets for the factory test on this board (the `config.ini` section of that name,
-  read through the SDK's `tt.user_config`; no `clock_frequency` means a stopped
-  clock, no `ui_in` means 0): a clock or inputs a visitor chose, which the Commander
-  does, are left as they are, and the state says both sets of values. Each look
+  board is changed only when its clock and the `ui_in` pins the chip drives are
+  exactly what the SDK itself sets for the factory test on this board (the
+  `config.ini` section of that name, read through the SDK's `tt.user_config`; no
+  `clock_frequency` means a stopped clock, no `ui_in` means 0; a pin a DIP switch
+  holds high is not compared): a clock or inputs a visitor chose, which the
+  Commander does, are left as they are, and the state says both sets of values. A
+  board whose section has no factory test entry is read the same way, which is not
+  what SDK 2.0.4 does there (it uses the design's own `clock_hz` if it has one), so
+  such a board is left alone after a visit unless it happens to be at those values.
+  The same rule holds for the look that retries a failed one: it finishes what the
+  failed look began only because the board holds a flag in RAM set just before the
+  first change (a soft reset clears it), and once the board has been used since a
+  failed first look, the next look is a visit's, with its quiet time. Each look
   first interrupts a program left running at the prompt (Ctrl-C twice), as the idle
   display's look does, and takes the reply from the line that starts with `safe=`, so
   the Commander's `tt.uo_out=N` monitor lines (a timer on the board that keeps
   running after a closed tab) are not mistaken for it; an exchange that fails because
-  of such a line is tried again after 5 s, three times, before the 10 minutes.
+  of such a line is tried again after 5 s, three times, before the 10 minutes (the
+  count starts again when the board is opened again and after a success).
   `/health` says what happened, in
   `safe_start.state`: `waiting`, `waiting: <why the board's kind is not
   known>`, `board not present`, `not a chip board`, `left: <why>`, `set:
   <what was changed>`, or `failed: <why>` (tried again after 10 minutes, or
-  when the board is opened again), with `looked_s_ago` and `looked_after` (the
-  last look, and whether it was for the opening of the board or a visit) and
+  when the board is opened again), with `looked_s_ago` (the last look) and
   `used_since_look`: true while a client is connected and after any use since the
-  last look, so the state is not known to hold until the next one; null when there
-  has been no look for this opening of the board (a reopening alone does not make it
-  true).
+  last look (the serial websocket counts a connect and a disconnect as use), so the
+  state is not known to hold until the next one; null when there has been no look
+  for this opening of the board (a reopening alone does not make it true). When
+  clock, `ui_in` and `uio_oe_pico` are all 0 the state is `left: already safe`.
 - Until 2026-10 the daemon copied every demo and every upload to the board's
   `/bitstreams` and loaded from there. Boards from that time still hold those
   files; the daemon neither reads nor removes them.

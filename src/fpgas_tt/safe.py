@@ -46,10 +46,17 @@ The rules:
   or a board without the SDK's ``tt`` object, is left as it is, and the look says so. After a visit the rule is
   stricter, because a visitor may leave the factory test selected with a clock and ``ui_in`` of their own (the
   Commander does that), and a slept laptop or a lost link looks like a visitor who has left: the board is changed
-  only when its clock and ``ui_in`` are exactly what the SDK itself sets for the factory test on this board, the
-  section of that name in its ``config.ini`` as ``tt.user_config`` holds it (``clock_frequency``, else a stopped
-  clock; ``ui_in``, else 0, as the SDK then leaves it). Anything else is left as it is, and said with both sets of
-  values. The start-up look keeps its rule: clocked, whatever the clock.
+  only when its clock and the ui_in pins the chip drives (GPIO_OE; a pin a DIP switch holds high is an input and
+  not compared) are exactly what the SDK itself sets for the factory test on this board, the section of that name
+  in its ``config.ini`` as ``tt.user_config`` holds it (``clock_frequency``, else a stopped clock; ``ui_in``, else
+  0, as the SDK then leaves it; SDK 2.0.4 with no such section uses the design's own ``clock_hz``, so there the
+  board is left alone). Anything else is left as it is, and said with both sets of values. The start-up look keeps
+  its rule: clocked, whatever the clock. Clock, ui_in and uio_oe_pico all 0 is ``left: already safe``.
+* Both looks are one board code with one flag. A look that failed (its reply lost, or the board interrupted)
+  may have changed the board already, so the code sets a global in the board's RAM just before its first change
+  and deletes it when the board is in the safe state; a look acts at the start values or when that global is
+  there, so a retry finishes the work but never acts on a visitor's choice. A soft reset clears it. When the board
+  has been used since a failed first look, the next look is a visit's: start values, and the quiet time.
 * A look asks the board at its raw REPL, which first interrupts (Ctrl-C twice, as ``ReplRunner`` always does) a
   program left running at the prompt, as the idle display's look does on FPGA boards. Use of the board directly on
   the Pi (mpremote, the serial device) does not pass through this daemon and is not seen.
@@ -57,16 +64,15 @@ The rules:
   monitor of uo_out is a timer on the board that prints ``tt.uo_out=N`` lines, at any moment, and keeps running
   after a closed tab. A line where the REPL expects its own framing makes the exchange fail; a failure of that
   kind (a protocol mismatch, or an error report that holds no traceback) is tried again after ``SOON`` seconds,
-  ``SOON_TRIES`` times in a row, before the long wait.
+  ``SOON_TRIES`` times in a row, before the long wait; the count starts again when the board is opened again
+  and after a success.
 * An exchange that failed is tried again after ``FAILED_WAIT`` seconds (for a visit once it is quiet then), or at
-  once when the board is opened again. That try acts on a factory test that is not being clocked too, because the
-  failed try may have stopped the clock itself, but only if nobody has used the board since the failure: that
-  licence ends with the first use. A visitor who connected in the meantime still has the board as they found it.
-* /health's ``safe_start`` says what the last look found or did (``state``), how long ago (``looked_s_ago``), for
-  which reason (``looked_after``: ``opening`` or ``visit``), and whether the board has been used since
-  (``used_since_look``: true while a client is connected and after any use since the look, when the state is no
-  longer known to hold; null when there has been no look for this opening of the board, and a reopening alone
-  does not make it true).
+  once when the board is opened again. A visitor who connected in the meantime still has the board as they found it.
+* /health's ``safe_start`` says what the last look found or did (``state``), how long ago (``looked_s_ago``), and
+  whether the board has been used since (``used_since_look``: true while a client is connected and after any use
+  since the look, when the state is no longer known to hold; the serial websocket touches the activity at connect
+  and disconnect. Null when there has been no look for this opening of the board: a reopening alone does not make
+  it true).
 """
 
 from __future__ import annotations
@@ -99,8 +105,19 @@ SOON_TRIES = 3
 SDK_MODE = "ASIC_RP_CONTROL"  # the mode in which the SDK applies the factory test's `ui_in = 1`
 MODE_RE = re.compile(r"[A-Z_]{1,32}")
 
+# One board code for every look; `__VISIT__` is True after a visit and False when the board is opened. It acts when
+#   * the factory test is enabled in ASIC_RP_CONTROL mode, and
+#   * the board is at the SDK's start values (after a visit: the clock and the driven ui_in pins exactly what the
+#     factory test's section of the board's config.ini gives, read through the SDK's own `tt.user_config`: the same
+#     in SDK 2.0.4 and 3.1.1; at the opening: clocked, whatever the clock), or
+#   * `_fo_mid` is in RAM: a global set just before the first change and deleted when the board has finished, so a
+#     look that finds it is finishing what an earlier look began (its reply lost, or it was interrupted). A soft
+#     reset clears it with the rest of the SDK's state.
+# A key the section lacks is what the SDK then leaves: no clock_frequency stops the clock (0), no ui_in leaves it,
+# which is read as 0. Only the ui_in pins the chip drives (GPIO_OE) are compared: a pin held high by a DIP switch is
+# left an input by the SDK and reads high. A clock or inputs a visitor chose are not touched.
 SAFE_CODE = (
-    "import json\n"
+    "import json, machine\n"
     "_fo_tt = globals().get('tt')\n"
     "_fo_r = {'sdk': _fo_tt is not None}\n"
     "if _fo_tt is not None:\n"
@@ -108,56 +125,53 @@ SAFE_CODE = (
     "    _fo_r['enabled'] = _fo_en.name if _fo_en else None\n"
     "    _fo_r['mode'] = _fo_tt.mode_str\n"
     "    _fo_r['clock_was'] = _fo_tt.auto_clocking_freq if _fo_tt.is_auto_clocking else 0\n"
-    f"    if _fo_r['enabled'] == {idle.SDK_START_DESIGN!r} and _fo_r['mode'] == {SDK_MODE!r}"
-    " and (_fo_r['clock_was'] or __RETRY__):\n"
+    f"    if _fo_r['enabled'] == {idle.SDK_START_DESIGN!r} and _fo_r['mode'] == {SDK_MODE!r}:\n"
     "        import time\n"
     "        from machine import Pin\n"
     "        _fo_r['ui_in_was'] = int(_fo_tt.ui_in.value)\n"
     "        _fo_r['uio_oe_was'] = int(_fo_tt.uio_oe_pico.value)\n"
-    "        _fo_tt.clock_project_stop()\n"
-    "        _fo_tt.uio_oe_pico.value = 0\n"
-    "        _fo_tt.ui_in.value = 0\n"  # the output register: a pin made an output below starts low
-    "        import machine\n"
-    "        _fo_r['held'] = []\n"
-    "        for _fo_i in range(8):\n"
-    "            _fo_p = getattr(_fo_tt.pins, 'ui_in%d' % _fo_i)\n"
+    "        _fo_oe = machine.mem32[" + GPIO_OE_EXPR + "]\n"  # SIO GPIO_OE: which pins the chip drives
+    "        _fo_mask = sum(1 << _fo_i for _fo_i in range(8)\n"
+    "                       if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1)\n"
+    "        try:\n"
+    f"            _fo_uc, _fo_name = _fo_tt.user_config, {idle.SDK_START_DESIGN!r}\n"
+    "            _fo_pc = _fo_uc.project(_fo_name) if _fo_uc.has_project(_fo_name) else None\n"
+    "            _fo_v = _fo_pc.clock_frequency if _fo_pc is not None and _fo_pc.has('clock_frequency') else 0\n"
+    "            _fo_r['start_clock'] = int(_fo_v, 0) if isinstance(_fo_v, str) else int(_fo_v)\n"
+    "            _fo_v = _fo_pc.ui_in if _fo_pc is not None and _fo_pc.has('ui_in') else 0\n"
+    "            _fo_r['start_ui_in'] = int(_fo_v, 0) if isinstance(_fo_v, str) else int(_fo_v)\n"
+    "            _fo_at = (_fo_r['clock_was'] == _fo_r['start_clock']\n"
+    "                      and (_fo_r['ui_in_was'] ^ _fo_r['start_ui_in']) & _fo_mask == 0)\n"
+    "        except Exception as _fo_e:\n"
+    "            _fo_r['start_error'] = type(_fo_e).__name__\n"
+    "            _fo_at = False\n"
+    "        if '_fo_mid' in globals() or (_fo_at if __VISIT__ else _fo_r['clock_was']):\n"
+    "            _fo_r['acted'] = True\n"
+    "            _fo_mid = True\n"
+    "            _fo_tt.clock_project_stop()\n"
+    "            _fo_tt.uio_oe_pico.value = 0\n"
+    "            _fo_tt.ui_in.value = 0\n"  # the output register: a pin made an output below starts low
+    "            _fo_r['held'] = []\n"
+    "            for _fo_i in range(8):\n"
+    "                _fo_p = getattr(_fo_tt.pins, 'ui_in%d' % _fo_i)\n"
     # Whatever the SDK believes: its pin keeps the mode it last set, and the boot check changed the pins behind
     # it (issue #196). An input with the pull-down first; driven only if it then reads low.
-    + designs.ui_in_guard(12, "_fo_r['held']")
-    + "            _fo_p.mode = Pin.OUT\n"
-    "        time.sleep_ms(5)\n"
-    "        _fo_oe = machine.mem32[" + GPIO_OE_EXPR + "]\n"  # SIO GPIO_OE: which pins the chip drives
-    "        _fo_r['clock'] = _fo_tt.auto_clocking_freq if _fo_tt.is_auto_clocking else 0\n"
-    "        _fo_r['ui_in'] = int(_fo_tt.ui_in.value)\n"
-    "        _fo_r['uio_oe'] = int(_fo_tt.uio_oe_pico.value)\n"
-    "        _fo_r['driven'] = [_fo_i for _fo_i in range(8)\n"
-    "                           if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1]\n"
+    + designs.ui_in_guard(16, "_fo_r['held']")
+    + "                _fo_p.mode = Pin.OUT\n"
+    "            time.sleep_ms(5)\n"
+    "            _fo_oe = machine.mem32[" + GPIO_OE_EXPR + "]\n"
+    "            _fo_r['clock'] = _fo_tt.auto_clocking_freq if _fo_tt.is_auto_clocking else 0\n"
+    "            _fo_r['ui_in'] = int(_fo_tt.ui_in.value)\n"
+    "            _fo_r['uio_oe'] = int(_fo_tt.uio_oe_pico.value)\n"
+    "            _fo_r['driven'] = [_fo_i for _fo_i in range(8)\n"
+    "                               if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1]\n"
+    # finished: the flag goes only when the state is the safe one, so a look whose end was not safe is finished later
+    "            if not _fo_r['clock'] and not _fo_r['uio_oe'] and 0 not in _fo_r['held']:\n"
+    "                del _fo_mid\n"
     # One write, with its end of line, under a prefix: the monitor's lines before and after it are not part of it.
     "print('safe=' + json.dumps(_fo_r) + '\\n', end='')\n"
 )
 SAFE_PREFIX = "safe="
-
-# After a visit the board is changed only when its clock and ui_in are exactly what the SDK itself sets for the
-# factory test on this board: the section of that name in the board's config.ini, read through the SDK's own
-# `tt.user_config` (UserConfig.has_project / project; UserProjectConfig.has / clock_frequency / ui_in: the same in
-# SDK 2.0.4 and 3.1.1). A key the section lacks is what the SDK then leaves: no clock_frequency stops the clock (0),
-# no ui_in leaves it alone, which is read as 0. A clock or inputs a visitor chose (the Commander selects the
-# factory test and drives ui_in too) are not touched.
-START_CODE = (
-    "    try:\n"
-    f"        _fo_uc, _fo_name = _fo_tt.user_config, {idle.SDK_START_DESIGN!r}\n"
-    "        _fo_pc = _fo_uc.project(_fo_name) if _fo_uc.has_project(_fo_name) else None\n"
-    "        _fo_v = _fo_pc.clock_frequency if _fo_pc is not None and _fo_pc.has('clock_frequency') else 0\n"
-    "        _fo_r['start_clock'] = int(_fo_v, 0) if isinstance(_fo_v, str) else int(_fo_v)\n"
-    "        _fo_v = _fo_pc.ui_in if _fo_pc is not None and _fo_pc.has('ui_in') else 0\n"
-    "        _fo_r['start_ui_in'] = int(_fo_v, 0) if isinstance(_fo_v, str) else int(_fo_v)\n"
-    "        _fo_r['ui_in_was'] = int(_fo_tt.ui_in.value)\n"
-    "        _fo_r['at_start'] = (_fo_r['clock_was'] == _fo_r['start_clock']\n"
-    "                             and _fo_r['ui_in_was'] == _fo_r['start_ui_in'])\n"
-    "    except Exception as _fo_e:\n"
-    "        _fo_r['start_error'] = type(_fo_e).__name__\n"
-    "        _fo_r['at_start'] = False\n"
-)
 
 
 def _word(value) -> str:
@@ -169,20 +183,12 @@ def _number(value) -> int | float | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def safe_code(retry: bool, visit: bool = False) -> str:
-    """SAFE_CODE for this look. `retry`: the daemon's own earlier try failed, and nobody has used the board since; it
-    may have stopped the clock itself, so a factory test that is not being clocked is no sign of a visitor then.
-    `visit`: the look after a visit, which acts (unless it is such a retry) only at the SDK's start values."""
-    code = SAFE_CODE.replace("__RETRY__", "True" if retry else "False")
-    if visit and not retry:
-        head = "    if _fo_r['enabled'] == "
-        a = code.index(head)
-        code = code[:a] + START_CODE + code[a:]
-        code = code.replace(" and (_fo_r['clock_was'] or False):\n", " and _fo_r['at_start']:\n")
-    return code
+def safe_code(visit: bool) -> str:
+    """SAFE_CODE for a look after a visit (`visit`) or for the one when the board is opened."""
+    return SAFE_CODE.replace("__VISIT__", "True" if visit else "False")
 
 
-def outcome(reply, retry: bool = False, visit: bool = False) -> str:
+def outcome(reply, visit: bool = False) -> str:
     """What the board's reply to SAFE_CODE says happened, for /health and the log. Raises ReplError when it is
     not such a reply, or when the board did not end in the safe state."""
     if not isinstance(reply, dict) or not isinstance(reply.get("sdk"), bool):
@@ -195,18 +201,19 @@ def outcome(reply, retry: bool = False, visit: bool = False) -> str:
     mode = reply.get("mode")
     if mode != SDK_MODE:
         return f"left: the board is in {mode if isinstance(mode, str) and MODE_RE.fullmatch(mode) else 'another'} mode"
-    if visit and not retry:
+    if reply.get("acted") is not True:
+        clock, ui_in = _number(reply.get("clock_was")), _number(reply.get("ui_in_was"))
+        if clock == 0 and ui_in == 0 and _number(reply.get("uio_oe_was")) == 0:
+            return "left: already safe (clock, ui_in and uio_oe_pico are all 0)"
+        if not visit:
+            return "left: the factory test is not being clocked (not the SDK's start state)"
         if reply.get("start_error"):
             return f"left: the board's config.ini section could not be read ({_word(reply['start_error'])})"
-        if reply.get("at_start") is not True:
-            was = f"clock {_number(reply.get('clock_was'))} Hz and ui_in {_number(reply.get('ui_in_was'))}"
-            start = f"{_number(reply.get('start_clock'))} Hz, ui_in {_number(reply.get('start_ui_in'))}"
-            return (
-                f"left: {was} are not the SDK's start values for {idle.SDK_START_DESIGN} (config.ini: {start}); "
-                "a visitor's choice, or already safe, left as it is"
-            )
-    elif not _number(reply.get("clock_was")) and not retry:
-        return "left: the factory test is not being clocked (not the SDK's start state)"
+        start = f"{_number(reply.get('start_clock'))} Hz, ui_in {_number(reply.get('start_ui_in'))}"
+        return (
+            f"left: clock {clock} Hz and ui_in {ui_in} are not the SDK's start values for {idle.SDK_START_DESIGN} "
+            f"(config.ini: {start}); a visitor's choice, left as it is"
+        )
     held, driven = reply.get("held"), reply.get("driven")
     if not (isinstance(held, list) and isinstance(driven, list) and all(isinstance(i, int) for i in held + driven)):
         raise ReplError("the board did not say which ui_in pins it drives", repr(reply))
@@ -252,8 +259,8 @@ class SafeStart:
         self.state = "waiting"
         self._done_for: int | None = None  # the opening of the board (bridge.opens) this is settled for
         self._visit: float | None = None  # idle.Activity.last as of the last look: a later one is a visit to look at
-        # The last look: when, why ("opening" or "visit"), for which opening of the board, and the use it knew of.
-        self._looked: tuple[float, str, int, float] | None = None
+        # The last look: when, for which opening of the board, and the use it knew of.
+        self._looked: tuple[float, int, float] | None = None
         self._seen: tuple[int, float] | None = None  # the opening last seen, and when it was first seen
         # After a failure: the opening, when to try again, and the use of the board it knew of (a retry that
         # finds the board used since is not the failed try's to finish).
@@ -264,14 +271,22 @@ class SafeStart:
     def health(self) -> dict:
         app = self._app
         looked = self._looked
-        if looked is None or looked[2] != app["bridge"].opens:
+        if looked is None or looked[1] != app["bridge"].opens:
             used = None  # no look for this opening of the board: nothing to be used since
         else:
-            used = bool(app["websockets"]) or app["activity"].last != looked[3]
+            used = bool(app["websockets"]) or app["activity"].last != looked[2]
         return {"state": self.state,
                 "looked_s_ago": None if looked is None else int(time.monotonic() - looked[0]),
-                "looked_after": None if looked is None else looked[1],
                 "used_since_look": used}  # fmt: skip
+
+    def _is_visit(self, opens: int) -> bool:
+        """Whether the look is the one after a visit: the board was looked at for this opening, or its first look
+        failed and the board has been used since (then a visitor's choice may be on it)."""
+        failed = self._retry
+        return self._done_for == opens or (failed is not None and failed[0] == opens and self._used(failed[2]))
+
+    def _used(self, stamp: float) -> bool:
+        return self._app["activity"].last != stamp
 
     def _after(self) -> float:
         """The quiet time after a visit: the idle display's, whether or not it runs on this board."""
@@ -290,11 +305,13 @@ class SafeStart:
         now = time.monotonic()
         if self._seen is None or self._seen[0] != opens:
             self._seen = (opens, now)
-        settled = self._done_for == opens
+            self._soon = 0
+        settled = self._is_visit(opens)
         stamp = app["activity"].last
-        if settled and stamp == self._visit:
+        if self._done_for == opens and stamp == self._visit:
             return None  # nobody has used the board since it was looked at
-        if self._retry is not None and self._retry[0] == opens and now < self._retry[1]:
+        failed = self._retry
+        if failed is not None and failed[0] == opens and now < failed[1] and not self._used(failed[2]):
             return None
         who = app["identify"]()
         if who.kind == identity.UNKNOWN:
@@ -326,26 +343,23 @@ class SafeStart:
             return self.state
         taken = app["taken"]
         stamp = app["activity"].last  # the use this look is for; one that comes meanwhile is looked at after it
-        visit = self._done_for == opens
-        why = "visit" if visit else "opening"
-        # The failed try's licence to act on a factory test that is not clocked ends when somebody has used the board.
-        retry = self._retry is not None and self._retry[0] == opens and self._retry[2] == stamp
+        visit = self._is_visit(opens)
         taken.take()
         try:
             async with asyncio.timeout(TAKEN_LIMIT):
-                out = await app["repl"].exec(safe_code(retry, visit), timeout=ASK_TIMEOUT, overall=ASK_TIMEOUT)
-            self._looked = (time.monotonic(), why, opens, stamp)
-            self.state = outcome(_reply(out), retry, visit)
+                out = await app["repl"].exec(safe_code(visit), timeout=ASK_TIMEOUT, overall=ASK_TIMEOUT)
+            self._looked = (time.monotonic(), opens, stamp)
+            self.state = outcome(_reply(out), visit)
             self._done_for, self._visit = opens, stamp
             self._retry, self._soon = None, 0
             log.info("safe start: %s", self.state)
         except (ReplBusy, ReplNoBoard):
             self.state = "board not present" if not app["bridge"].present else "waiting"
         except TimeoutError:
-            self._looked = (time.monotonic(), why, opens, stamp)
+            self._looked = (time.monotonic(), opens, stamp)
             self._failed(opens, ReplError("the board did not answer in time"), stamp)
         except ReplError as exc:
-            self._looked = (time.monotonic(), why, opens, stamp)
+            self._looked = (time.monotonic(), opens, stamp)
             self._failed(opens, exc, stamp)
         finally:
             taken.release()
