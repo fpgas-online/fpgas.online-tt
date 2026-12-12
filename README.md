@@ -65,9 +65,9 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
 
   | Route | Description |
   |-------|-------------|
-  | `GET /designs` | `{"enabled": str\|null, "library": {"max_bytes", "used_bytes"}, "designs": [{"name", "title", "author", "description", "docs_url", "repo_url", "clock_hz", "pinout", "source": "demo"\|"library"\|"upload"}, ...]}` — every demo whose `.bin` is on the Pi, with its metadata from `index.json`, every library entry kept here and every upload; a library entry has an upload's placeholders (`""`, `clock_hz` null, `pinout` `{}`) plus `size`, since its metadata is in the site's index; `enabled` is what the board's SDK says is loaded (`null` when the SDK is not running) |
-  | `POST /designs/{name}/enable` | body `{"clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int}`, every key optional (see "Driving `ui_in`" below) → `{"enabled": name, "clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int, "ui_in_driven": [int], "ui_in_held": [int], "ui_in_inputs": [int], "released": [int]}`; if the board's SDK is not running, does what the Commander does in that case (a soft reset from the friendly REPL: Ctrl-C twice, Ctrl-B, Ctrl-D, which runs the board's own `main.py`), then sends the bitstream and loads it; bounded to a 25 s overall REPL deadline (below the site proxy's own 30 s/45 s read timeouts, so a stuck load still gets a clean 502 from this daemon instead of the client seeing a raw connection reset); loading a library entry refreshes its LRU time |
-  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400); removes the oldest uploads first so at most 16 remain |
+  | `GET /designs` | `{"enabled": str\|null, "library": {"max_bytes", "used_bytes"}, "designs": [{"name", "title", "author", "description", "docs_url", "repo_url", "clock_hz", "pinout", "source": "demo"\|"library"\|"upload"}, ...]}` — every demo whose `.bin` is on the Pi, with its metadata from `index.json`, every library entry kept here and every upload; a library entry has an upload's placeholders (`""`, `clock_hz` null, `pinout` `{}`) plus `size`, since its metadata is in the site's index; an upload's `clock_hz` is the clock it was last loaded with successfully, kept on the Pi (below), and null when none was ever given (a demo's is from `index.json`); `enabled` is what the board's SDK says is loaded (`null` when the SDK is not running) |
+  | `POST /designs/{name}/enable` | body `{"clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int}`, every key optional (see "Driving `ui_in`" below) → `{"enabled": name, "clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int, "ui_in_driven": [int], "ui_in_held": [int], "ui_in_inputs": [int], "released": [int]}`; if the board's SDK is not running, does what the Commander does in that case (a soft reset from the friendly REPL: Ctrl-C twice, Ctrl-B, Ctrl-D, which runs the board's own `main.py`), then sends the bitstream and loads it; bounded to a 25 s overall REPL deadline (below the site proxy's own 30 s/45 s read timeouts, so a stuck load still gets a clean 502 from this daemon instead of the client seeing a raw connection reset); loading a library entry refreshes its LRU time; `clock_hz` is 1 to 125000000 (the most the SDK's PWM clock can make, else 400 before the board is touched); an upload loaded without `clock_hz` runs at the clock it was last loaded with, and the answer's `clock_hz` is the one used (null: none was ever given, so the SDK's own 100 Hz); a demo or a library entry gets only the clock in the body; when the SDK did not set the clock that was asked for (read back after the call, within 1 % or 1 Hz; not checked below 3 Hz, where the SDK gives no read-back) the answer is `502 {"error": "REPL task failed", "detail": "asked for N Hz, ...: M Hz runs. NAME is loaded"}`: the design is loaded and `enabled` names it, and the next load works without a power cycle |
+  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400); removes the oldest uploads first so at most 16 remain; an upload under a name already used is a new design, and the clock the old one was loaded with is forgotten (as it is for an upload removed to make room) |
   | `GET /library` | `{"max_bytes", "used_bytes", "entries": [{"id", "bin_sha256", "bin_bytes", "used_at"}, ...]}`; never asks the board |
   | `POST /library/{id}` | multipart form (`meta`: `{"id", "bin_sha256", "bin_bytes"}`, at most 4 KiB; `file`, at most 256 KiB) → `201`, or `200` when the same `bin_sha256` is already kept, `{"id", "bin_bytes", "bin_sha256", "evicted": [str, ...], "hides_upload": bool}`; checks the meta's keys and types, that `meta.id` is `{id}`, that `{id}` is not a demo's or `idle_display` (409), and the file's size, SHA-256, size cap and preamble (400); the board is not involved |
 
@@ -87,7 +87,13 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   bitstream set (`index.json` + `<name>.bin` files). `--uploads-dir` (default
   `/var/lib/fpgas-tt/uploads`, the service's `StateDirectory`) keeps uploads;
   on the fleet's Pis that is lost at a reboot, like everything else a visitor
-  leaves on a Pi.
+  leaves on a Pi. Beside an upload `<name>.bin` the daemon keeps the clock it
+  was last loaded with successfully, as `<name>.clock` (`{"clock_hz": N}`),
+  written whole or not at all after a load that set that clock, and only for the
+  file that was loaded. It is never on the demo board. It is not a design and
+  does not count against the 16 uploads, a new upload of the name or the
+  removal of the upload takes it away, and a file that is damaged, too big, not
+  a plain file or out of range is no clock and is logged.
 - **The VGA library** (`library.py`) is a cache of prebuilt bitstreams of Tiny
   Tapeout VGA designs, pushed by the
   [site](https://github.com/fpgas-online/fpgas.online-site) with
@@ -298,7 +304,11 @@ the board.
    ```
 
    It answers with `"enabled": "my_design"` once the FPGA runs it, after a few
-   seconds. Send `{}` for a design that uses no clock from the board.
+   seconds. The clock is at most 125 MHz, and the daemon keeps it for this
+   upload: the next load, without a `clock_hz`, uses it again. Send `{}` for a
+   design that uses no clock from the board (the SDK then leaves 100 Hz). If the
+   SDK does not set the clock, the answer is a 502 that says what was asked and
+   what runs; the design is loaded all the same.
 
 The design is also in the list on the board's page, until the Pi restarts.
 Any other answer names what went wrong (the table of routes, above).

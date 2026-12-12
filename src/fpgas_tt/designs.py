@@ -9,6 +9,19 @@ afterwards is what the SDK's ``tt.shuttle.<design>.enable()`` leaves (``tt.shutt
 design), and no file is involved. The files an older daemon copied to the board's /bitstreams are left
 alone: not read, not removed.
 
+Clocks. A load ends in the SDK applying the design's clock, 100 Hz when the load gave none (BitStream's default),
+so a load without a clock_hz always leaves 100 Hz. A demo or library design gets the clock of the request and
+nothing else. An upload keeps the clock it was last loaded with successfully, in the uploads directory on the Pi
+(``<name>.clock``, beside ``<name>.bin``; never on the board): ``GET /designs`` gives it as ``clock_hz``, an
+enable without one uses it, an enable with one uses that and stores it once the load has succeeded (and only
+if the upload is still the file that was loaded). A new upload under the name, or an upload removed to make
+room, loses it; a clock file that is damaged or hostile is no clock, and is logged. A clock is at most
+CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make). After the SDK's clock call the board says what clock
+runs (``tt.auto_clocking_freq``) and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a
+mismatch, or a clock call that raised, is ClockNotSet (502). The design is loaded then and `tt.shuttle.enabled`
+names it, the ui_in pins are driven as for any load, and nothing is stored, so the next load needs no power
+cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there.
+
 Board-side facts (TT SDK 3.1.0, FPGA breakout): ``tt.shuttle.enable(design)`` resets the pins, records
 ``tt.shuttle.enabled`` and calls ``ttboard.fpga.fabricfoxv2.spi_transferPIO(design.file)``, which opens that
 path with the module's ``open`` and reads 128 bytes at a time; ``tt.clock_project_PWM(hz)`` sets the clock. The

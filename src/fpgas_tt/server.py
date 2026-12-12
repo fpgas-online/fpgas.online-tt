@@ -7,8 +7,11 @@ Endpoints:
                                  frames from the server are JSON events; text
                                  frames from the client are written to the board
                                  as UTF-8 bytes.
-  GET  /designs                 (fpga only) list the designs on this Pi + which is loaded
-  POST /designs/{name}/enable   (fpga only) load a design into the FPGA, optional clock_hz
+  GET  /designs                 (fpga only) list the designs on this Pi + which is loaded; an upload's
+                                 clock_hz is the clock it was last loaded with (null: none was given)
+  POST /designs/{name}/enable   (fpga only) load a design into the FPGA, optional clock_hz (1 to 125 MHz, the
+                                 most the SDK's PWM clock makes); an upload without one is loaded with the
+                                 clock it was last loaded with, and 502 says when the SDK did not set the clock
   POST /bitstream               (fpga only) upload a bitstream (multipart: name, file)
   GET  /library                 (fpga only) the VGA library entries kept on this Pi; never asks the board
   POST /library/{id}            (fpga only) keep a VGA library entry the site pushes (multipart: meta, file)
@@ -25,7 +28,8 @@ the boot check's report on this Pi, read at each request. The design, bitstream 
 present, 409 another task is running (or a name taken by a demo, the idle display or a library entry),
 404 no such design (including a name POSTed to /designs/{name}/enable that
 could never be valid -- rejected before the REPL is touched), 502 REPL task
-failed (with detail -- ANSI/non-printable bytes stripped, \n kept), 400
+failed (with detail -- ANSI/non-printable bytes stripped, \n kept; also when the design is loaded but the SDK
+did not set the clock asked for: the detail says what was asked and what runs), 400
 validation errors, 500 internal error (an unexpected exception, logged with
 a traceback; always JSON, never aiohttp's default text/plain).
 """
