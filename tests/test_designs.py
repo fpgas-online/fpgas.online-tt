@@ -192,6 +192,12 @@ async def test_list_designs_is_the_pis_designs_with_what_the_board_has_loaded(ru
     assert u["source"] == "upload" and u["title"] == "" and u["clock_hz"] is None and u["pinout"] == {}
 
 
+async def test_a_demo_says_what_the_camera_shows(runner, fake_repl, uploads):
+    """`camera` is index.json's; a demo package from before the line gives "", not an error."""
+    listed = {d["name"]: d["camera"] for d in (await designs.list_designs(runner, DEMOS, uploads))["designs"]}
+    assert listed == {"tt_um_demo_a": "A digit counts.", "tt_um_demo_b": ""}
+
+
 async def test_list_designs_on_a_board_whose_sdk_is_not_running_says_nothing_is_loaded(runner, fake_repl, uploads):
     del fake_repl._globals["tt"]  # as after a raw-REPL soft reset
     assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] is None
@@ -527,7 +533,7 @@ async def test_listing_reports_library_entries_in_upload_shape_with_size(runner,
     body = await designs.list_designs(runner, DEMOS, uploads, library_dir=lib)
     assert [d["name"] for d in body["designs"]] == ["my_upload", "tt_um_demo_a", "tt_um_demo_b", id]
     assert body["designs"][-1] == {
-        "name": id, "title": "", "author": "", "description": "", "docs_url": "", "repo_url": "",
+        "name": id, "title": "", "author": "", "description": "", "camera": "", "docs_url": "", "repo_url": "",
         "clock_hz": None, "pinout": {}, "source": "library", "size": 4096,
     }  # fmt: skip
     assert body["designs"][0]["source"] == "upload" and "size" not in body["designs"][0]
