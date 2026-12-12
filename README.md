@@ -274,8 +274,9 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   what SDK 2.0.4 does there (it uses the design's own `clock_hz` if it has one), so
   such a board is left alone after a visit unless it happens to be at those values.
   The same rule holds for the look that retries a failed one: it finishes what the
-  failed look began only because the board holds a flag in RAM set just before the
-  first change (a soft reset clears it), and once the board has been used since a
+  failed look began only because the board holds a marker in RAM, set just before the
+  first change to the look's use stamp and deleted when the state is safe (a soft
+  reset clears it; any use of the board ends its licence), and once the board has been used since a
   failed first look, the next look is a visit's, with its quiet time. Each look
   first interrupts a program left running at the prompt (Ctrl-C twice), as the idle
   display's look does, and takes the reply from the line that starts with `safe=`, so

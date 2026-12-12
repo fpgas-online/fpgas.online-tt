@@ -6,9 +6,9 @@ fpgas.online-test-designs issue #181: at every start the SDK (2.0.4) loads its d
 ``ui_in = 1``, in ASIC_RP_CONTROL mode, where the RP chip drives ``ui_in``. With ``ui_in[0]`` high the factory test
 drives its counter onto ``uio`` (``uio_oe = 0xff``). The Pi's Pmod HAT makes one net of each of ui_in[1:3] and
 uio[1:3] (HAT JA2-4 and JB2-4 are the same Pi GPIOs 10, 9 and 11), so the RP chip driving ``ui_in[1:3]`` low and
-the chip driving its counter bits fight on those three nets, from power-on. Tim, 2026-10-08 (tt-6): "Both (b) and
-(c)": (b) each chip board's ``config.ini`` is changed (his word for that write, done by hand, board by board) and
-(c) this: the daemon sets a safe state in RAM.
+the chip driving its counter bits fight on those three nets, from power-on.
+Tim, 2026-10-08: the boards' ``config.ini`` is changed by hand, and the
+daemon sets a safe state in RAM.
 
 The safe state: the project clock stopped (its pin released), the RP chip's own ``uio`` pins released
 (``uio_oe_pico`` 0, all inputs), and ``ui_in`` driven to 0 by the RP chip, so the factory test leaves ``uio`` as
@@ -20,10 +20,9 @@ guard for the DIP switches), each ui_in pin is made an input with the SDK's pull
 is, and is driven only if it then reads low, ``ui_in[0]`` first (with it low the chip lets go of
 ``uio``, and so of ui_in[1:3] through the HAT). A pin still held high, by a DIP switch that is on, is left an
 input and said. Which pins are driven is read back from the chip's GPIO_OE (``rpregs.GPIO_OE_EXPR``, chosen by
-SYSINFO PART), not from the SDK. Nothing
-is written to a file on the board (Tim, 2026-10-05); the state lasts until the board's SDK
-starts again, which a visitor's soft reset does without closing the USB device (fpgas.online-tt issue 31, seen
-on a TT06 board on 12 December 2026): the safe state is then gone and the SDK's start state is back.
+SYSINFO PART), not from the SDK. Nothing is written to a file on the board (Tim, 2026-10-05); the state lasts
+until the SDK starts again (a visitor's soft reset does that without closing the USB device: fpgas.online-tt issue
+31).
 
 The rules:
 
@@ -41,22 +40,17 @@ The rules:
   in the settle time, or first, has the board as they find it for that opening of the board, and is looked at
   after leaving like any other. A visitor who connects while the daemon asks is held, not bridged, until it has
   finished (``Taken``): the same as at the start.
-* Only the SDK's start state is changed: ``tt_um_factory_test`` enabled, in ASIC_RP_CONTROL mode, and clocked.
-  Any other project or mode, a factory test that is not being clocked (a visitor's, or a board already made safe),
-  or a board without the SDK's ``tt`` object, is left as it is, and the look says so. After a visit the rule is
-  stricter, because a visitor may leave the factory test selected with a clock and ``ui_in`` of their own (the
-  Commander does that), and a slept laptop or a lost link looks like a visitor who has left: the board is changed
-  only when its clock and the ui_in pins the chip drives (GPIO_OE; a pin a DIP switch holds high is an input and
-  not compared) are exactly what the SDK itself sets for the factory test on this board, the section of that name
-  in its ``config.ini`` as ``tt.user_config`` holds it (``clock_frequency``, else a stopped clock; ``ui_in``, else
-  0, as the SDK then leaves it; SDK 2.0.4 with no such section uses the design's own ``clock_hz``, so there the
-  board is left alone). Anything else is left as it is, and said with both sets of values. The start-up look keeps
-  its rule: clocked, whatever the clock. Clock, ui_in and uio_oe_pico all 0 is ``left: already safe``.
-* Both looks are one board code with one flag. A look that failed (its reply lost, or the board interrupted)
-  may have changed the board already, so the code sets a global in the board's RAM just before its first change
-  and deletes it when the board is in the safe state; a look acts at the start values or when that global is
-  there, so a retry finishes the work but never acts on a visitor's choice. A soft reset clears it. When the board
-  has been used since a failed first look, the next look is a visit's: start values, and the quiet time.
+* Only the SDK's start state is changed: ``tt_um_factory_test`` enabled, in ASIC_RP_CONTROL mode. Anything else, or
+  no ``tt`` object, is left as it is, and the look says so. Clock, ui_in and uio_oe_pico all 0 is "left: already safe".
+* The opening look needs the factory test clocked, at any clock. After a visit the clock and the ui_in pins the
+  chip drives (GPIO_OE; a pin a DIP switch holds high is not compared) must equal the factory test's section of the
+  board's ``config.ini`` (``tt.user_config``; no ``clock_frequency`` is a stopped clock, no ``ui_in`` is 0; SDK 2.0.4
+  with no section uses the design's ``clock_hz``, so such a board is left alone): a visitor's clock and inputs stay.
+* One board code serves both looks. It sets a marker in the board's RAM just before its first change, the look's
+  use stamp as a string, and deletes it when the state is safe. A look acts at the start values or when the marker
+  equals its own stamp, so a retry with no use in between finishes the work and a visitor's use ends the marker's
+  licence. A soft reset clears it.
+* If the first look failed and the board has been used since, the next look is a visit's: start values, quiet time.
 * A look asks the board at its raw REPL, which first interrupts (Ctrl-C twice, as ``ReplRunner`` always does) a
   program left running at the prompt, as the idle display's look does on FPGA boards. Use of the board directly on
   the Pi (mpremote, the serial device) does not pass through this daemon and is not seen.
@@ -68,11 +62,8 @@ The rules:
   and after a success.
 * An exchange that failed is tried again after ``FAILED_WAIT`` seconds (for a visit once it is quiet then), or at
   once when the board is opened again. A visitor who connected in the meantime still has the board as they found it.
-* /health's ``safe_start`` says what the last look found or did (``state``), how long ago (``looked_s_ago``), and
-  whether the board has been used since (``used_since_look``: true while a client is connected and after any use
-  since the look, when the state is no longer known to hold; the serial websocket touches the activity at connect
-  and disconnect. Null when there has been no look for this opening of the board: a reopening alone does not make
-  it true).
+* /health's ``safe_start``: ``state``, ``looked_s_ago``, and ``used_since_look`` (true while a client is connected
+  or after any use since the look; null when no look yet for this opening of the board).
 """
 
 from __future__ import annotations
@@ -97,25 +88,15 @@ ASK_TIMEOUT = 5.0
 TAKEN_LIMIT = 10.0
 # After an exchange that failed, the board is left alone this long before the next try.
 FAILED_WAIT = 600.0
-# ...except a failure that looks like the Commander's monitor of uo_out (a timer on the board that prints `tt.uo_out=N`
-# lines at any moment, and keeps doing so after a closed tab): a line where the REPL expects its own framing. That is
-# tried again after SOON seconds, up to SOON_TRIES times in a row, before the long wait.
+# ...except a failure from the Commander's uo_out monitor lines in the REPL framing (see the module text): tried again
+# after SOON seconds, SOON_TRIES times in a row.
 SOON = 5.0
 SOON_TRIES = 3
 SDK_MODE = "ASIC_RP_CONTROL"  # the mode in which the SDK applies the factory test's `ui_in = 1`
 MODE_RE = re.compile(r"[A-Z_]{1,32}")
 
-# One board code for every look; `__VISIT__` is True after a visit and False when the board is opened. It acts when
-#   * the factory test is enabled in ASIC_RP_CONTROL mode, and
-#   * the board is at the SDK's start values (after a visit: the clock and the driven ui_in pins exactly what the
-#     factory test's section of the board's config.ini gives, read through the SDK's own `tt.user_config`: the same
-#     in SDK 2.0.4 and 3.1.1; at the opening: clocked, whatever the clock), or
-#   * `_fo_mid` is in RAM: a global set just before the first change and deleted when the board has finished, so a
-#     look that finds it is finishing what an earlier look began (its reply lost, or it was interrupted). A soft
-#     reset clears it with the rest of the SDK's state.
-# A key the section lacks is what the SDK then leaves: no clock_frequency stops the clock (0), no ui_in leaves it,
-# which is read as 0. Only the ui_in pins the chip drives (GPIO_OE) are compared: a pin held high by a DIP switch is
-# left an input by the SDK and reads high. A clock or inputs a visitor chose are not touched.
+# One board code for every look (see the module text): `__VISIT__` is True after a visit and `__STAMP__` is the use
+# stamp, as a string, that the marker `_fo_mid` must equal for a look to finish an earlier look's work.
 SAFE_CODE = (
     "import json, machine\n"
     "_fo_tt = globals().get('tt')\n"
@@ -244,8 +225,7 @@ def outcome(reply, visit: bool = False) -> str:
 
 
 def _reply(out: str) -> dict:
-    """The board's reply: the line of its output that starts with SAFE_PREFIX. Other lines (the Commander's monitor
-    of uo_out prints `tt.uo_out=N` lines from a timer on the board, at any moment) are not part of it."""
+    """The board's reply: the line of its output that starts with SAFE_PREFIX. Other lines are not part of it."""
     found = [line.strip()[len(SAFE_PREFIX) :] for line in out.splitlines() if line.strip().startswith(SAFE_PREFIX)]
     if not found:
         raise ReplError("the board did not say what state it is in", out)
@@ -370,8 +350,7 @@ class SafeStart:
         return self.state
 
     def _failed(self, opens: int, exc: ReplError, stamp: float) -> None:
-        # The monitor's lines can land where the REPL expects its own framing, whenever the timer fires: a failure of
-        # that kind is tried again soon, a few times, and any other waits the long time.
+        # A monitor line in the REPL framing: tried again soon, a few times; any other failure waits the long time.
         if "REPL protocol mismatch" in str(exc) or (str(exc) == "REPL task failed" and "Traceback" not in exc.detail):
             self._soon += 1
         else:
