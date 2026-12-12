@@ -4,6 +4,7 @@ import errno
 import os
 import random
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -1249,3 +1250,48 @@ def test_a_clock_file_of_an_earlier_upload_put_back_is_no_clock(uploads):
     assert designs.read_clock(uploads, "my_upload") is None
     (uploads / "my_upload.clock").write_text('{"clock_hz": 1000}')  # made by hand: no upload named in it
     assert designs.read_clock(uploads, "my_upload") is None
+
+
+# -- three things mutation testing showed the tests did not hold (review of issue 30) --
+def test_an_upload_and_its_clock_are_read_under_the_stores_lock(uploads):
+    """`_read_design` takes the lock a store holds, so the bytes and the clock it returns are one upload's, never a
+    new upload's bytes with the old one's clock (or the reverse)."""
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    done = threading.Event()
+
+    def read():
+        designs._read_design(DEMOS, uploads, "my_upload")
+        done.set()
+
+    with designs._STORE_LOCK:
+        t = threading.Thread(target=read)
+        t.start()
+        assert not done.wait(0.3)  # held up by the store's lock
+    assert done.wait(5)
+    t.join()
+
+
+@pytest.mark.parametrize("kind", ["directory", "fifo"])
+def test_a_clock_entry_that_is_not_a_plain_file_is_not_opened(uploads, caplog, kind):
+    """A FIFO opened for reading would block a thread of the daemon; a directory is only refused when read."""
+    designs.store_upload(uploads, "my_upload", PRE)
+    if kind == "directory":
+        (uploads / "my_upload.clock").mkdir()
+    else:
+        os.mkfifo(uploads / "my_upload.clock")
+    assert designs.read_clock(uploads, "my_upload") is None
+    assert "not a plain file" in caplog.text
+
+
+def test_the_listing_reads_the_clock_of_uploads_only(uploads, lib, monkeypatch):
+    """A listed demo or library entry never has a clock of this kind, so its name's file is not read. (The listing
+    would be the same if it were read: this holds that the Pi does not read a file per name for nothing.)"""
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    for name in ("tt_um_demo_a", id, "my_upload"):
+        designs.store_upload(uploads, name, PRE)
+    read = []
+    real = designs.read_clock
+    monkeypatch.setattr(designs, "read_clock", lambda d, n: read.append(n) or real(d, n))
+    designs._listing(DEMOS, uploads, lib)
+    assert read == ["my_upload"]
