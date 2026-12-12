@@ -145,9 +145,9 @@ SAFE_CODE = (
     "        except Exception as _fo_e:\n"
     "            _fo_r['start_error'] = type(_fo_e).__name__\n"
     "            _fo_at = False\n"
-    "        if '_fo_mid' in globals() or (_fo_at if __VISIT__ else _fo_r['clock_was']):\n"
+    "        if globals().get('_fo_mid') == __STAMP__ or (_fo_at if __VISIT__ else _fo_r['clock_was']):\n"
     "            _fo_r['acted'] = True\n"
-    "            _fo_mid = True\n"
+    "            _fo_mid = __STAMP__\n"
     "            _fo_tt.clock_project_stop()\n"
     "            _fo_tt.uio_oe_pico.value = 0\n"
     "            _fo_tt.ui_in.value = 0\n"  # the output register: a pin made an output below starts low
@@ -166,7 +166,10 @@ SAFE_CODE = (
     "            _fo_r['driven'] = [_fo_i for _fo_i in range(8)\n"
     "                               if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1]\n"
     # finished: the flag goes only when the state is the safe one, so a look whose end was not safe is finished later
-    "            if not _fo_r['clock'] and not _fo_r['uio_oe'] and 0 not in _fo_r['held']:\n"
+    "            _fo_h = sum(1 << _fo_i for _fo_i in _fo_r['held'])\n"
+    "            if (not _fo_r['clock'] and not _fo_r['uio_oe'] and 0 not in _fo_r['held']\n"
+    "                    and sorted(_fo_r['held'] + _fo_r['driven']) == list(range(8))\n"
+    "                    and not _fo_r['ui_in'] & ~_fo_h & 255):\n"
     "                del _fo_mid\n"
     # One write, with its end of line, under a prefix: the monitor's lines before and after it are not part of it.
     "print('safe=' + json.dumps(_fo_r) + '\\n', end='')\n"
@@ -183,9 +186,10 @@ def _number(value) -> int | float | None:
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def safe_code(visit: bool) -> str:
-    """SAFE_CODE for a look after a visit (`visit`) or for the one when the board is opened."""
-    return SAFE_CODE.replace("__VISIT__", "True" if visit else "False")
+def safe_code(visit: bool, stamp: float) -> str:
+    """SAFE_CODE for a look after a visit (`visit`) or for the one when the board is opened. `stamp` is the use of
+    the board (idle.Activity.last) the look is for: the marker on the board is that, as a string."""
+    return SAFE_CODE.replace("__VISIT__", "True" if visit else "False").replace("__STAMP__", repr(str(stamp)))
 
 
 def outcome(reply, visit: bool = False) -> str:
@@ -347,7 +351,7 @@ class SafeStart:
         taken.take()
         try:
             async with asyncio.timeout(TAKEN_LIMIT):
-                out = await app["repl"].exec(safe_code(visit), timeout=ASK_TIMEOUT, overall=ASK_TIMEOUT)
+                out = await app["repl"].exec(safe_code(visit, stamp), timeout=ASK_TIMEOUT, overall=ASK_TIMEOUT)
             self._looked = (time.monotonic(), opens, stamp)
             self.state = outcome(_reply(out), visit)
             self._done_for, self._visit = opens, stamp

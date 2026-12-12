@@ -289,7 +289,6 @@ def test_the_reply_says_already_safe_when_clock_ui_in_and_uio_oe_are_all_0():
     assert safe.outcome({**left, "ui_in_was": 1}, visit=True).startswith("left: clock 0 Hz and ui_in 1 are not")
 
 
-GPIO_OE_LINE = "        _fo_oe = machine.mem32[0xd0000020]\n"
 GPIO_OE_EXPR_LINE = (
     "        _fo_oe = machine.mem32[(0xd0000030 if (machine.mem32[0x40000000] >> 12) & 0xffff == 4"
     " else 0xd0000020)]\n"
@@ -308,7 +307,7 @@ def test_gpio_oe_expr_by_chip(part, address):
 
 
 def test_safe_code_uses_the_expression():
-    code = safe.safe_code(False)
+    code = safe.safe_code(False, 12.5)
     assert f"machine.mem32[{rpregs.GPIO_OE_EXPR}]" in code
     assert GPIO_OE_EXPR_LINE in code
     assert "import sys" not in code
@@ -328,11 +327,11 @@ def test_an_rp2350_reply_whose_driven_pins_are_the_ones_made_outputs_is_set():
 def test_safe_code_byte_identical(visit):
     """The text sent to the board is what the snapshot says; it has one flag and nothing else left to fill in."""
     snapshot = Path(__file__).parent / "data" / f"safe_code_visit_{str(visit).lower()}.txt"
-    code = safe.safe_code(visit)
+    code = safe.safe_code(visit, 12.5)
     assert code == snapshot.read_text()
     assert designs.ui_in_guard(16, "_fo_r['held']") in code
     assert "__" not in code.replace("__name__", "")  # no placeholder survives
-    assert f"if '_fo_mid' in globals() or (_fo_at if {visit} else _fo_r['clock_was']):" in code
+    assert f"if globals().get('_fo_mid') == '12.5' or (_fo_at if {visit} else _fo_r['clock_was']):" in code
 
 
 # -- one more look after each visit (issue 31): a soft reset by a visitor undoes the safe state without closing the
@@ -831,3 +830,67 @@ async def test_the_soon_count_starts_again_when_the_board_is_opened_again(bridge
     bridge.opens += 1  # the board came back
     assert (await start.step()).startswith("failed: REPL protocol mismatch")
     assert start._retry[1] - time.monotonic() <= safe.SOON  # a soon wait again, not the long one
+
+
+# M1: the marker on the board belongs to the look that set it; a visitor's use ends it
+@pytest.mark.parametrize("visitor", ["1 MHz", "clock stopped"])
+@pytest.mark.parametrize("switch", ["on", "off"])
+async def test_a_marker_left_by_a_failed_look_does_not_outlive_a_visitor(
+    bridge, fake_repl, tmp_path, settled, visitor, switch
+):
+    chip_sdk_started(fake_repl)
+    tt = fake_repl.tt
+    tt.released_by_the_boot_check()
+    tt.dip_on = {0}  # ui_in[0] held high: the opening look cannot make the board safe, and leaves its marker
+    app = an_app(bridge, tmp_path, lambda: IS_OTHER)
+    start = safe.SafeStart(app)
+    assert (await start.step()).startswith("failed: the board did not take the safe state")
+    assert "_fo_mid" in fake_repl._globals
+    # a visitor, with no soft reset, chooses a clock and inputs of their own, and leaves
+    clock = 1_000_000 if visitor == "1 MHz" else 0
+    tt.clock_hz = clock
+    tt.ui_in.value = 0x81
+    tt.dip_on = {0} if switch == "on" else set()
+    app["activity"].touch()
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1
+    before = (tt.clock_hz, tt.ui_in.value, driven(tt))  # (the fake's pins read what the HAT and the counter make of it)
+    state = await start.step()
+    assert state.startswith("left: clock "), state
+    assert (tt.clock_hz, tt.ui_in.value, driven(tt)) == before and tt.clock_hz == clock
+
+
+async def test_a_retry_with_no_use_in_between_still_finishes_the_failed_look(bridge, fake_repl, tmp_path, settled):
+    chip_sdk_started(fake_repl)
+    tt = fake_repl.tt
+    tt.released_by_the_boot_check()
+    tt.dip_on = {0}
+    start = safe.SafeStart(an_app(bridge, tmp_path, lambda: IS_OTHER))
+    assert (await start.step()).startswith("failed: ")
+    tt.dip_on = set()
+    start._retry = (start._retry[0], 0.0, start._retry[2])
+    assert (await start.step()).startswith("set: ")
+
+
+# M2: the board keeps the marker for every failure outcome() would raise on
+async def test_a_look_whose_driven_pins_are_not_all_accounted_for_keeps_its_marker(
+    bridge, fake_repl, tmp_path, settled, monkeypatch
+):
+    chip_sdk_started(fake_repl)
+    tt = fake_repl.tt
+    real = type(tt).gpio_oe
+    gpio = tt.ui_pin(7).gpio_num
+    start = safe.SafeStart(an_app(bridge, tmp_path, lambda: IS_OTHER))
+    with monkeypatch.context() as m:
+        m.setattr(type(tt), "gpio_oe", lambda self: real(self) & ~(1 << gpio))  # pin 7 not reported as driven
+        assert (await start.step()).startswith("failed: the board did not take the safe state")
+    assert "_fo_mid" in fake_repl._globals
+    start._retry = (start._retry[0], 0.0, start._retry[2])
+    assert (await start.step()).startswith("set: ") and "_fo_mid" not in fake_repl._globals
+
+
+# M3
+def test_a_uio_oe_pico_that_is_not_0_is_not_already_safe():
+    left = {"sdk": True, "enabled": "tt_um_factory_test", "mode": "ASIC_RP_CONTROL", "clock_was": 0,
+            "ui_in_was": 0, "uio_oe_was": 4}  # fmt: skip
+    assert safe.outcome(left).startswith("left: the factory test is not being clocked")
+    assert safe.outcome(left, visit=True).startswith("left: clock 0 Hz and ui_in 0 are not")

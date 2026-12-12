@@ -26,9 +26,9 @@ if _fo_tt is not None:
         except Exception as _fo_e:
             _fo_r['start_error'] = type(_fo_e).__name__
             _fo_at = False
-        if '_fo_mid' in globals() or (_fo_at if True else _fo_r['clock_was']):
+        if globals().get('_fo_mid') == '12.5' or (_fo_at if True else _fo_r['clock_was']):
             _fo_r['acted'] = True
-            _fo_mid = True
+            _fo_mid = '12.5'
             _fo_tt.clock_project_stop()
             _fo_tt.uio_oe_pico.value = 0
             _fo_tt.ui_in.value = 0
@@ -49,6 +49,9 @@ if _fo_tt is not None:
             _fo_r['uio_oe'] = int(_fo_tt.uio_oe_pico.value)
             _fo_r['driven'] = [_fo_i for _fo_i in range(8)
                                if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1]
-            if not _fo_r['clock'] and not _fo_r['uio_oe'] and 0 not in _fo_r['held']:
+            _fo_h = sum(1 << _fo_i for _fo_i in _fo_r['held'])
+            if (not _fo_r['clock'] and not _fo_r['uio_oe'] and 0 not in _fo_r['held']
+                    and sorted(_fo_r['held'] + _fo_r['driven']) == list(range(8))
+                    and not _fo_r['ui_in'] & ~_fo_h & 255):
                 del _fo_mid
 print('safe=' + json.dumps(_fo_r) + '\n', end='')
