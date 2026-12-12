@@ -12,8 +12,8 @@ Endpoints:
   POST /designs/{name}/enable   (fpga only) load a design into the FPGA, optional clock_hz (1 to 125 MHz, the
                                  most the SDK's PWM clock makes); an upload without one is loaded with the
                                  clock it was last loaded with. The answer's clock_hz is the clock asked for or
-                                 stored, clock_hz_actual the one the SDK reports (null below 3 Hz), clock_kept
-                                 (uploads, when a clock was given) whether it was stored; 502 "clock not set"
+                                 stored (in memory), clock_hz_actual the one the SDK reports (null below
+                                 3 Hz); 502 "clock not set"
                                  says when the SDK did not set the clock
   POST /bitstream               (fpga only) upload a bitstream (multipart: name, file)
   GET  /library                 (fpga only) the VGA library entries kept on this Pi; never asks the board

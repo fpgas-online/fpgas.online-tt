@@ -99,7 +99,7 @@ class FakeShuttle:
         if self._tt is not None:
             # The SDK's apply_user_config, in the usual modes: the design's clock (BitStream's default is 100)
             # is applied after the transfer, so a load without a clock_hz leaves 100 Hz (a design with a section of
-            # its own name in the board's config.ini gets that section's clock instead: not modelled here).
+            # its own name in the board's config.ini gets that section's clock_frequency, or none: not modelled).
             self._tt.apply_clock(design.clock_hz)
         return True
 
@@ -191,7 +191,8 @@ class FakePort:
 def sdk_best_rp2040_freq(freq: int, max_rp2040_freq: int = 133_000_000) -> int:
     """`DemoBoard._get_best_rp2040_freq` of SDK 3.1.0 (the boards run 3.1.1, whose demoboard.py is the same),
     line by line: the RP system clock the SDK picks for a PWM clock of `freq`. Python floats are doubles where
-    MicroPython's are singles; that only matters at a tie, and none was found over some 60 000 clocks."""
+    MicroPython's are singles: over the whole range 470 of 125 million clocks differ between the two, and none
+    changes the verdict of the tolerance."""
     if freq > max_rp2040_freq // 2:
         raise ValueError("Requested frequency too high")
     if freq <= 48_000_000 // (2**24 - 1):

@@ -1,6 +1,5 @@
 import ast
 import asyncio
-import errno
 import os
 import random
 import re
@@ -876,12 +875,6 @@ async def test_an_enable_without_a_clock_uses_the_stored_one_and_a_given_one_rep
     assert (await _load(runner, uploads))["clock_hz"] == 2_000_000
 
 
-async def test_the_stored_clock_is_on_the_pi_beside_the_upload_and_never_on_the_board(runner, fake_repl, uploads):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    before = board_tree(fake_repl)
-    await _load(runner, uploads, 10_000_000)
-    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin", "my_upload.clock"]
-    assert board_tree(fake_repl) == before
 
 
 async def test_a_failed_load_stores_no_clock_and_keeps_the_old_one(runner, fake_repl, uploads, monkeypatch):
@@ -927,78 +920,14 @@ async def test_a_clock_is_not_stored_for_a_design_replaced_while_it_loaded(runne
     assert _listed_clock(uploads) is None  # the clock was for the design that is gone
 
 
-def test_removing_an_upload_to_make_room_removes_its_clock(uploads):
-    for i, name in enumerate(("up_old", "up_mid", "up_new")):
-        designs.store_upload(uploads, name, PRE + bytes([i]), keep=4)
-        os.utime(uploads / f"{name}.bin", (1000 + i, 1000 + i))
-        designs.write_clock(uploads, name, 1000 * (i + 1))
-    assert designs.store_upload(uploads, "up_newest", PRE, keep=2) == ["up_old", "up_mid"]
-    assert sorted(p.name for p in uploads.iterdir()) == ["up_new.bin", "up_new.clock", "up_newest.bin"]
 
 
-def test_a_clock_file_is_never_a_design_nor_counts_against_the_limit(uploads):
-    for name in ("a", "a_clock", "clock"):
-        designs.store_upload(uploads, name, PRE)
-        designs.write_clock(uploads, name, 5)
-    (uploads / "orphan.clock").write_text('{"clock_hz": 5}')  # its upload is gone
-    (uploads / "x.clock.bin").write_bytes(PRE)  # not a name: never offered
-    assert designs.design_names(DEMOS, uploads) == ["a", "a_clock", "clock", "tt_um_demo_a", "tt_um_demo_b"]
-    assert designs.has_upload(uploads, "a") and not designs.has_upload(uploads, "orphan")
-    # three uploads, keep=3: nothing is evicted although there are six files; the orphan clock goes
-    assert designs.store_upload(uploads, "a", PRE + b"2", keep=3) == []
-    assert not (uploads / "orphan.clock").exists()
-    assert designs.read_clock(uploads, "a") is None  # replaced under the same name
-    assert designs.read_clock(uploads, "a_clock") == 5 and designs.read_clock(uploads, "clock") == 5
 
 
-def test_a_clock_is_stored_whole_or_not_at_all(uploads, monkeypatch):
-    designs.store_upload(uploads, "my_upload", PRE)
-    designs.write_clock(uploads, "my_upload", 1000)
-
-    def fails(*a, **k):
-        raise OSError("disk full")
-
-    with monkeypatch.context() as m:
-        m.setattr(designs.os, "replace", fails)
-        with pytest.raises(OSError):
-            designs.write_clock(uploads, "my_upload", 2000)
-    assert designs.read_clock(uploads, "my_upload") == 1000
-    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin", "my_upload.clock"]  # no temporary file
 
 
-@pytest.mark.parametrize(
-    "content",
-    [b"", b"garbage", b"[]", b'{"clock_hz": "10"}', b'{"clock_hz": true}', b'{"clock_hz": 1.5}',
-     b'{"clock_hz": -1}', b'{"clock_hz": 125000001}', b'{"clock_hz": null}', b"{}", b"\xff\xfe",
-     b'{"clock_hz": 5}' + b" " * 4096, b'{"clock_hz": NaN}', b'{"clock_hz": 5'],
-)  # fmt: skip
-def test_a_damaged_or_hostile_clock_file_is_no_clock_and_is_logged(uploads, caplog, content):
-    designs.store_upload(uploads, "my_upload", PRE)
-    (uploads / "my_upload.clock").write_bytes(content)
-    assert designs.read_clock(uploads, "my_upload") is None
-    assert "my_upload.clock" in caplog.text
 
 
-def test_a_clock_file_that_is_a_link_or_a_directory_is_no_clock(uploads, caplog, tmp_path):
-    designs.store_upload(uploads, "my_upload", PRE)
-    (tmp_path / "elsewhere").write_text('{"clock_hz": 5}')
-    (uploads / "my_upload.clock").symlink_to(tmp_path / "elsewhere")
-    assert designs.read_clock(uploads, "my_upload") is None
-    (uploads / "my_upload.clock").unlink()
-    (uploads / "my_upload.clock").mkdir()
-    assert designs.read_clock(uploads, "my_upload") is None
-    assert designs.read_clock(uploads, "../x") is None and designs.read_clock(uploads, "") is None
-    (uploads / "my_upload.clock").rmdir()
-    (uploads / "my_upload.clock").symlink_to(tmp_path / "elsewhere")
-    designs.store_upload(uploads, "my_upload", PRE + b"2")  # replacing it removes the link, not what it points to
-    assert not (uploads / "my_upload.clock").exists() and (tmp_path / "elsewhere").exists()
-
-
-async def test_a_hostile_clock_file_loads_with_no_clock(runner, fake_repl, uploads):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    (uploads / "my_upload.clock").write_text('{"clock_hz": 999999999999}')
-    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
-    assert _listed_clock(uploads) is None
 
 
 async def test_demos_and_library_designs_get_the_clock_they_were_given_and_never_a_stored_one(
@@ -1152,104 +1081,18 @@ async def test_clock_hz_actual_is_null_when_no_clock_was_asked_for_or_none_can_b
 
 
 # -- a clock that could not be kept, or removed (review of issue 30) --
-async def test_clock_kept_says_whether_the_clock_was_kept_and_only_where_there_is_something_to_keep(
-    runner, fake_repl, uploads, lib
-):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    assert (await _load(runner, uploads, 1_000_000))["clock_kept"] is True
-    assert "clock_kept" not in await _load(runner, uploads)  # the stored clock was only used
-    assert "clock_kept" not in await _load(runner, uploads, 1_000_000, name="tt_um_demo_a")  # a demo keeps nothing
-    id, sha, data = ENTRIES[1]
-    library.store(lib, id, sha, data, 1 << 20)
-    assert "clock_kept" not in await _load(runner, uploads, 1_000_000, name=id, library_dir=lib)
-    designs.store_upload(uploads, "other", UP_BYTES)
-    assert "clock_kept" not in await _load(runner, uploads, name="other")  # no clock given, none stored
 
 
-async def test_a_clock_that_cannot_be_stored_after_a_good_load_is_not_an_error(
-    runner, fake_repl, uploads, monkeypatch, caplog
-):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-
-    def full(*a, **k):
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    monkeypatch.setattr(designs, "_write_clock_locked", full)
-    out = await _load(runner, uploads, 10_000_000)  # the design runs: this is an answer, not a 500
-    assert (out["enabled"], out["clock_hz"], out["clock_kept"]) == ("my_upload", 10_000_000, False)
-    assert "No space left" in caplog.text and "my_upload" in caplog.text
-    assert _listed_clock(uploads) is None
-    assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] == "my_upload"
 
 
-async def test_a_clock_for_an_upload_replaced_while_it_loaded_is_not_kept_and_says_so(
-    runner, fake_repl, uploads, monkeypatch
-):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    real = designs.load_design
-
-    async def replaced_meanwhile(*args, **kwargs):
-        out = await real(*args, **kwargs)
-        designs.store_upload(uploads, "my_upload", UP_BYTES + b"new")
-        return out
-
-    monkeypatch.setattr(designs, "load_design", replaced_meanwhile)
-    assert (await _load(runner, uploads, 10_000_000))["clock_kept"] is False
 
 
-def test_an_entry_called_clock_that_is_a_directory_does_not_fail_an_upload(uploads, caplog):
-    designs.store_upload(uploads, "my_upload", PRE)
-    (uploads / "my_upload.clock").mkdir()
-    (uploads / "my_upload.clock" / "x").write_text("in the way")
-    (uploads / "orphan.clock").mkdir()
-    (uploads / "orphan.clock" / "x").write_text("in the way")
-    assert designs.store_upload(uploads, "my_upload", PRE + b"2") == []  # stored, as the 201 says
-    assert designs.store_upload(uploads, "another", PRE) == []
-    assert designs.read_clock(uploads, "my_upload") is None
-    assert "my_upload.clock" in caplog.text and "orphan.clock" in caplog.text
-    assert (uploads / "my_upload.bin").read_bytes() == PRE + b"2"
 
 
-async def test_a_directory_in_the_place_of_the_clock_is_a_clock_not_kept_never_a_500(runner, fake_repl, uploads):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    (uploads / "my_upload.clock").mkdir()
-    out = await _load(runner, uploads, 10_000_000)
-    assert out["clock_kept"] is False and fake_repl.tt.clock_hz == 10_000_000
 
 
-async def test_a_stale_clock_that_could_not_be_removed_is_never_given_to_the_new_upload(
-    runner, fake_repl, uploads, monkeypatch, caplog
-):
-    designs.store_upload(uploads, "my_upload", UP_BYTES)
-    await _load(runner, uploads, 10_000_000)
-    stale = (uploads / "my_upload.clock").read_bytes()
-    real = Path.unlink
-
-    def cannot(self, *a, **k):  # the clock of the old upload cannot be removed (an immutable file, say)
-        if self.name.endswith(".clock"):
-            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
-        return real(self, *a, **k)
-
-    with monkeypatch.context() as m:
-        m.setattr(Path, "unlink", cannot)
-        designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")  # a new design; its 201 stands
-    assert (uploads / "my_upload.clock").read_bytes() == stale  # it is still there
-    assert "my_upload.clock" in caplog.text
-    assert designs.read_clock(uploads, "my_upload") is None
-    assert _listed_clock(uploads) is None
-    fake_repl.tt.clock_log.clear()
-    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
 
 
-def test_a_clock_file_of_an_earlier_upload_put_back_is_no_clock(uploads):
-    designs.store_upload(uploads, "my_upload", PRE)
-    designs.write_clock(uploads, "my_upload", 1000)
-    old = (uploads / "my_upload.clock").read_bytes()
-    designs.store_upload(uploads, "my_upload", PRE + b"2")
-    (uploads / "my_upload.clock").write_bytes(old)
-    assert designs.read_clock(uploads, "my_upload") is None
-    (uploads / "my_upload.clock").write_text('{"clock_hz": 1000}')  # made by hand: no upload named in it
-    assert designs.read_clock(uploads, "my_upload") is None
 
 
 # -- three things mutation testing showed the tests did not hold (review of issue 30) --
@@ -1271,16 +1114,6 @@ def test_an_upload_and_its_clock_are_read_under_the_stores_lock(uploads):
     t.join()
 
 
-@pytest.mark.parametrize("kind", ["directory", "fifo"])
-def test_a_clock_entry_that_is_not_a_plain_file_is_not_opened(uploads, caplog, kind):
-    """A FIFO opened for reading would block a thread of the daemon; a directory is only refused when read."""
-    designs.store_upload(uploads, "my_upload", PRE)
-    if kind == "directory":
-        (uploads / "my_upload.clock").mkdir()
-    else:
-        os.mkfifo(uploads / "my_upload.clock")
-    assert designs.read_clock(uploads, "my_upload") is None
-    assert "not a plain file" in caplog.text
 
 
 def test_the_listing_reads_the_clock_of_uploads_only(uploads, lib, monkeypatch):
@@ -1295,3 +1128,39 @@ def test_the_listing_reads_the_clock_of_uploads_only(uploads, lib, monkeypatch):
     monkeypatch.setattr(designs, "read_clock", lambda d, n: read.append(n) or real(d, n))
     designs._listing(DEMOS, uploads, lib)
     assert read == ["my_upload"]
+
+
+async def test_the_clocks_are_in_the_daemons_memory_and_no_file_is_made(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin"]
+    assert _listed_clock(uploads) == 10_000_000
+
+
+def test_an_upload_removed_to_make_room_takes_its_clock_with_it(uploads):
+    for i, name in enumerate(("up_old", "up_mid", "up_new")):
+        designs.store_upload(uploads, name, PRE + bytes([i]), keep=4)
+        os.utime(uploads / f"{name}.bin", (1000 + i, 1000 + i))
+        assert designs.write_clock(uploads, name, 1000 * (i + 1))
+    assert designs.store_upload(uploads, "up_newest", PRE, keep=2) == ["up_old", "up_mid"]
+    assert [designs.read_clock(uploads, n) for n in ("up_old", "up_mid", "up_new")] == [None, None, 3000]
+    designs.store_upload(uploads, "up_old", PRE)  # the name is used again: a new design, not the old one's clock
+    assert designs.read_clock(uploads, "up_old") is None
+
+
+async def test_an_upload_that_failed_to_replace_the_old_one_leaves_its_clock(
+    runner, fake_repl, uploads, monkeypatch
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+
+    def fails(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(designs.os, "replace", fails)
+        with pytest.raises(OSError):
+            designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")
+    assert (uploads / "my_upload.bin").read_bytes() == UP_BYTES  # the old design is still the upload
+    assert _listed_clock(uploads) == 10_000_000  # and keeps its clock
+    assert (await _load(runner, uploads))["clock_hz"] == 10_000_000

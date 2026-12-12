@@ -11,20 +11,21 @@ alone: not read, not removed.
 
 Clocks. A load ends in the SDK applying the design's clock: the one the load gave, or BitStream's default of 100 Hz
 when it gave none. A design whose name has a section of its own in the board's config.ini gets that section's
-clock_frequency instead (``tt_um_factory_test`` has 10 Hz there), so what runs after a load without a clock_hz is
-100 Hz or that. A demo or library design gets the clock of the request and nothing else. An upload keeps the clock
-it was last loaded with successfully, in the uploads directory on the Pi (``<name>.clock``, beside ``<name>.bin``
-and naming that upload file; never on the board): ``GET /designs`` gives it as ``clock_hz`` (null: none was given),
-an enable without one uses it, an enable with one uses that and stores it once the load has succeeded, and only
-if the upload is still the file that was loaded. The answer says ``clock_kept`` then, false when it could not be
-written (the design runs all the same). A new upload under the name, or an upload removed to make room, loses it,
-and a clock file that could not be removed is never read for the new upload. A file that is damaged or hostile is
-no clock, and is logged. A clock is at most CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make). After the
-SDK's clock call the board says what clock the SDK reports (``tt.auto_clocking_freq``): that is the answer's
-``clock_hz_actual``, and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a mismatch, or a
-clock call that raised, is ClockNotSet (502 "clock not set"). The design is loaded then and `tt.shuttle.enabled`
-names it, the ui_in pins are driven as for any load, and nothing is stored, so the next load needs no power
-cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there and
+clock_frequency instead (``tt_um_factory_test`` has 10 Hz there), or, when the section has none, no clock at all
+(the SDK stops it): so what runs after a load without a clock_hz is 100 Hz or what the section says. A demo or
+library design gets the clock of the request and nothing else. An upload keeps the clock it was last loaded with
+successfully, in the daemon's memory, beside nothing: no file, on the Pi or the board. Uploads are lost at a
+reboot of the Pi anyway, and a restart of the daemon without a reboot forgets the clocks and keeps the uploads.
+``GET /designs`` gives it as ``clock_hz`` (null: none was given), an enable without one uses it, an enable with
+one uses that and keeps it once the load has succeeded, and only if the upload is still the file that was loaded.
+It names the upload file by its inode, mtime and size, so it is never given to another upload of the name: a new
+upload (or one removed to make room) has none, and an upload that failed to replace the old one leaves the old
+design and its clock as they were. A clock is at most CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make).
+After the SDK's clock call the board says what clock the SDK reports (``tt.auto_clocking_freq``): that is the
+answer's ``clock_hz_actual``, and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a mismatch,
+or a clock call that raised, is ClockNotSet (502 "clock not set"). The design is loaded then and
+`tt.shuttle.enabled` names it, the ui_in pins are driven as for any load, and nothing is kept, so the next load
+needs no power cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there and
 ``clock_hz_actual`` is null.
 
 Board-side facts (TT SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same; FPGA breakout):
@@ -45,7 +46,6 @@ import json
 import logging
 import os
 import re
-import stat
 import tempfile
 import threading
 import time
@@ -82,16 +82,16 @@ IDLE_NAME = "idle_display"
 # published, may have them driven.
 UI_IN_LIBRARY_ONLY = "ui_in is only for VGA library designs"
 # A clock is read back after the SDK has set it, and must be what was asked for within this tolerance: the larger
-# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1.5 % of the clock. The
-# SDK cannot make every clock exactly (SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same). It picks
-# the RP system clock in steps of 1 MHz, and of 2 MHz above 136 MHz (`_get_best_rp2040_freq`), and for a clock
-# above 68 MHz the only divisor is 2, so the system clock is twice the clock rounded down to a 2 MHz step: the
-# clock made is lower by up to 1 MHz, which is (f - 68 MHz) / f for f between 68 and 69 MHz and at most 1/69 =
-# 1.449 % (68.9 MHz runs at 68 MHz). Below 68 MHz the SDK's search finds a divisor within 0.8 % (25.175 MHz runs
-# at 25.25 MHz, 0.30 % off). tests/test_designs.py runs the SDK's arithmetic (copied into tests/fakerepl.py) over
-# 20 000 clocks and every clock from 68 to 70 MHz and checks both bounds. 1.5 % is above the worst case. It is
-# far below what a clock that was not set shows (the old clock, or none, differs by orders of magnitude), except
-# for an old clock within 1.5 % of the new one, which cannot be told apart and is not claimed to be.
+# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1.5 % of the clock. The SDK
+# cannot make every clock exactly (SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same). It picks the
+# RP system clock in steps of 1 MHz, and of 2 MHz above 136 MHz (`_get_best_rp2040_freq`). Above 68 MHz the only
+# divisor is 2, so the system clock is twice the clock rounded down to a 2 MHz step and the clock made is up to
+# 1 MHz lower: (f - 68 MHz) / f for f between 68 and 69 MHz, at most 1/69 = 1.449 % (68.9 MHz runs at 68 MHz).
+# Below 68 MHz the search can land lower or higher, by up to 0.8 % (25.175 MHz runs at 25.25 MHz). The test in
+# tests/test_designs.py runs the SDK's arithmetic (copied into tests/fakerepl.py) over 20 000 clocks and every
+# clock from 68 to 70 MHz and checks both bounds. 1.5 % is above the worst case, and far below what a clock that
+# was not set shows (the old clock, or none, differs by orders of magnitude), except for an old clock within
+# 1.5 % of the new one, which cannot be told apart and is not claimed to be.
 CLOCK_TOLERANCE_REL = 0.015
 CLOCK_TOLERANCE_ABS_HZ = 1
 # Below this the SDK clocks with a PIO state machine and not with the PWM. `tt.auto_clocking_freq` then only
@@ -106,10 +106,7 @@ PIO_CLOCK_BELOW_HZ = 3
 # demo index's `clock_hz` is only listed, the library's metadata is the site's); the clock of a load is checked
 # here, whoever asked for it. The demos' own clocks come from their packages, not from this repository.
 CLOCK_HZ_MIN, CLOCK_HZ_MAX = 1, 125_000_000
-# An upload's clock is kept beside it, in the uploads directory, as `<name>.clock`: a name never has a dot, so
-# this is never an upload's name (an upload is `<name>.bin`), and it is never read as a design.
-CLOCK_SUFFIX = ".clock"
-CLOCK_FILE_MAX_BYTES = 256  # `{"clock_hz": 125000000}` is 23; a bigger file is not one of ours
+
 
 class ValidationError(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
@@ -213,57 +210,13 @@ def _upload_file(uploads_dir: Path, name: str) -> Path:
     return Path(uploads_dir) / f"{name}.bin"
 
 
-def _clock_file(uploads_dir: Path, name: str) -> Path:
-    return Path(uploads_dir) / f"{name}{CLOCK_SUFFIX}"
-
-
-def _no_constant(name: str):
-    raise ValueError(f"{name} is not JSON")
-
-
-def read_clock(uploads_dir: Path, name: str) -> int | None:
-    """The clock upload `name` was last loaded with, in Hz, or None when none was kept. A file that is not a
-    plain file of ours (a link, a directory, too big, not JSON, no integer `clock_hz` from 0 to CLOCK_HZ_MAX) is
-    no clock, and is logged."""
-    if not NAME_RE.match(name or ""):
-        return None
-    path = _clock_file(uploads_dir, name)
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        log.warning("uploads: %s cannot be read (%s); no clock", path, exc)
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        log.warning("uploads: %s is not a plain file; no clock", path)
-        return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        with os.fdopen(fd, "rb") as f:
-            raw = f.read(CLOCK_FILE_MAX_BYTES + 1)
-        if len(raw) > CLOCK_FILE_MAX_BYTES:
-            raise ValueError("too big")
-        doc = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
-        hz = doc.get("clock_hz") if isinstance(doc, dict) else None
-        if isinstance(hz, bool) or not isinstance(hz, int) or not 0 <= hz <= CLOCK_HZ_MAX:
-            raise ValueError(f"clock_hz is {hz!r}")
-    except (OSError, ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
-        log.warning("uploads: %s is damaged (%s); no clock", path, exc)
-        return None
-    # The clock names the file it was kept for. One that could not be removed when its upload was replaced (or
-    # was put back) is not given to the new upload: the clock of a new design is forgotten, whatever happened
-    # to the file.
-    now = _stamp(_upload_file(uploads_dir, name))
-    if now is None or doc.get("upload") != list(now):
-        log.warning("uploads: %s is the clock of an earlier upload; no clock", path)
-        return None
-    return hz
+# The clocks the uploads were last loaded with, in memory (see the module text): (uploads dir, name) -> (the upload
+# file's `_stamp`, Hz). An entry whose stamp is not the file's now is another upload's, and is never read.
+_CLOCKS: dict[tuple[str, str], tuple[tuple[int, int, int], int]] = {}
 
 
 def _stamp(path: Path) -> tuple[int, int, int] | None:
-    """Which file `path` is, so that a clock is kept only for the very file that was loaded: a new upload under
-    the same name is a new file."""
+    """Which file `path` is (inode, mtime, size): a new upload under the same name is a new file."""
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -271,40 +224,22 @@ def _stamp(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _forget_clock(uploads_dir: Path, name: str) -> bool:
-    """Remove the clock of `name`; whether it is gone. A link is removed, never followed. What cannot be removed (a
-    directory, a file that may not be removed) is logged and left: it must not fail an upload that is stored, and
-    `read_clock` does not give it to a new upload."""
-    path = _clock_file(uploads_dir, name)
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        log.warning("uploads: %s cannot be removed (%s); it is never read for another upload", path, exc)
-        return False
-    return True
-
-
-def _write_clock_locked(uploads_dir: Path, name: str, hz: int, stamp: tuple[int, int, int]) -> None:
-    fd, tmp = tempfile.mkstemp(dir=uploads_dir, prefix=f".{name}{CLOCK_SUFFIX}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"clock_hz": int(hz), "upload": list(stamp)}, f)
-        os.replace(tmp, _clock_file(uploads_dir, name))
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+def read_clock(uploads_dir: Path, name: str) -> int | None:
+    """The clock upload `name` was last loaded with, in Hz, or None when none was kept for this very file."""
+    kept = _CLOCKS.get((str(uploads_dir), name))
+    if kept is None or kept[0] != _stamp(_upload_file(uploads_dir, name)):
+        return None
+    return kept[1]
 
 
 def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> bool:
-    """Keep `hz` as the clock of upload `name`, whole or not at all, naming the upload file it is for. With `stamp`
-    (from `_read_design`) only if the upload is still the file that was loaded; without an upload there is
-    nothing to keep it for. Returns whether it was kept; raises OSError when it could not be written."""
-    uploads_dir = Path(uploads_dir)
+    """Keep `hz` as the clock of upload `name`. With `stamp` (from `_read_design`) only if the upload is still the
+    file that was loaded; without an upload there is nothing to keep it for. Returns whether it was kept."""
     with _STORE_LOCK:
         now = _stamp(_upload_file(uploads_dir, name))
         if now is None or (stamp is not None and now != stamp):
             return False
-        _write_clock_locked(uploads_dir, name, hz, now)
+        _CLOCKS[(str(uploads_dir), name)] = (now, int(hz))
         return True
 
 
@@ -359,7 +294,6 @@ def store_upload(uploads_dir: Path, name: str, data: bytes, keep: int = MAX_UPLO
     uploads_dir = Path(uploads_dir)
     with _STORE_LOCK:  # one upload at a time: two making room at once would remove each other's files
         uploads_dir.mkdir(parents=True, exist_ok=True)
-        _forget_clock(uploads_dir, name)  # a new upload is a new design: before it appears, never after
         fd, tmp = tempfile.mkstemp(dir=uploads_dir, prefix=f".{name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -372,19 +306,9 @@ def store_upload(uploads_dir: Path, name: str, data: bytes, keep: int = MAX_UPLO
         others.sort(key=lambda n: (_upload_file(uploads_dir, n).stat().st_mtime, n))
         evicted = others[: max(0, len(others) - (keep - 1))]
         for n in evicted:
-            _forget_clock(uploads_dir, n)
+            _CLOCKS.pop((str(uploads_dir), n), None)
             _upload_file(uploads_dir, n).unlink(missing_ok=True)
-        _drop_orphan_clocks(uploads_dir)
         return evicted
-
-
-def _drop_orphan_clocks(uploads_dir: Path) -> None:
-    """Under the lock: a clock whose upload is not here (a store cut short) is removed."""
-    files = set(os.listdir(uploads_dir))
-    for f in files:
-        base = f[: -len(CLOCK_SUFFIX)]
-        if f.endswith(CLOCK_SUFFIX) and NAME_RE.match(base) and f"{base}.bin" not in files:
-            _forget_clock(uploads_dir, base)
 
 
 # -- snippets --
@@ -707,18 +631,12 @@ async def enable_design(
                                      library=is_library, overall=left)  # fmt: skip
     except TimeoutError as exc:
         raise ReplError("the load did not finish in time") from exc
-    answer = {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
-              "ui_in_mask": ui_in_mask, "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
-              "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
     if stamp is not None and given is not None:
-        # Only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded.
-        # The design runs whether or not the clock could be kept (a full disk): that is `clock_kept`, not an error.
-        try:
-            answer["clock_kept"] = await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
-        except OSError:
-            log.exception("uploads: the clock of %s could not be kept; the design is loaded", name)
-            answer["clock_kept"] = False
-    return answer
+        # only a load that succeeded, with the clock it was given, is kept, and only for the file that was loaded
+        await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
+    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
+            "ui_in_mask": ui_in_mask, "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
+            "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
 
 
 def _bits(value, what: str, out: str) -> list[int]:
