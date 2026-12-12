@@ -4,8 +4,8 @@
 Series tags are two-component, ``vX.Y`` (e.g. ``v0.1``; ``v0.0`` is the
 convention for the root commit) -- this matches the repo's tag ruleset,
 which only admits vX.Y-shaped tags. At tag ``vX.Y`` the version is ``X.Y``;
-N commits later ``X.Y.postN``. With no matching tag (the current upstream
-state) it falls back to ``0.0.post<commit count>``. It increments on every
+N commits later ``X.Y.postN``. Without such a tag there is no version: the
+script fails, and with it the build. The version increments on every
 commit, so each push publishes a new, upgradeable package with no manual
 bump and no tag. All forms are valid Debian versions verbatim, and match
 the ``hatch-vcs`` post-release scheme used elsewhere in the fpgas.online
@@ -61,33 +61,30 @@ def version() -> str:
         _fail(
             "this is a shallow git clone (e.g. `git clone --depth 1`, or a CI "
             "checkout without full history). packaging/deb-version.py derives "
-            "the package version from the full commit history (git describe / "
-            "`git rev-list --count`), and in a shallow clone that count is "
-            "truncated -- it would silently produce a wrong version (e.g. "
-            "0.0.post1) that looks like a downgrade from previously published "
-            "releases, instead of failing. Fix: use a full clone, e.g. `git "
+            "the package version from the full commit history (git describe), "
+            "which a shallow clone does not have. Fix: use a full clone, e.g. `git "
             "fetch --unshallow`, or set `fetch-depth: 0` on the checkout step "
             "in the build workflow."
         )
     try:
         describe = _git("describe", "--tags", "--long", "--match", "v[0-9]*")
-        m = re.match(r"^v(.+)-(\d+)-g[0-9a-f]+$", describe)
-        if m:
-            base, n = m.group(1), int(m.group(2))
-            return base if n == 0 else f"{base}.post{n}"
-    except subprocess.CalledProcessError:
-        pass
+    except subprocess.CalledProcessError as e:
+        # No count of the commits instead: it is a wrong version whenever a tag exists that was not fetched.
+        _fail(
+            f"git describe finds no version tag (vX.Y) in {REPO}: {e.stderr.strip()}. "
+            "v0.0 is on the root commit: if it is missing here, run `git fetch --tags`."
+        )
     except FileNotFoundError:
         _fail(
             "'git' executable not found on PATH; packaging/deb-version.py "
             "cannot derive a package version without it. Install git (and "
             "ensure it is on PATH) before running this script or the build."
         )
-    # No matching tag yet: fall back to a monotonic count-based version.
-    try:
-        return "0.0.post" + _git("rev-list", "--count", "HEAD")
-    except Exception:
-        return "0.0"
+    m = re.match(r"^v(.+)-(\d+)-g[0-9a-f]+$", describe)
+    if not m:
+        _fail(f"git describe says {describe!r}, which is not vX.Y-<commits>-g<hash>")
+    base, n = m.group(1), int(m.group(2))
+    return base if n == 0 else f"{base}.post{n}"
 
 
 def main() -> None:
