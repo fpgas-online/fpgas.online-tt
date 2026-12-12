@@ -62,6 +62,20 @@ IDLE_NAME = "idle_display"
 # Ruling BA: ui_in pins are tied to uio on the Welland HAT, so only a library entry, whose mask the harness
 # published, may have them driven.
 UI_IN_LIBRARY_ONLY = "ui_in is only for VGA library designs"
+# A clock is read back after the SDK has set it, and must be what was asked for within this tolerance: the larger
+# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1 % of the clock. The SDK
+# cannot make every clock exactly: it picks the RP system clock in steps of 1 MHz (2 MHz above 136 MHz) and an
+# even divisor of it, and only warns when the best it finds is not exact (SDK 3.1.0, `_get_best_rp2040_freq`:
+# the 25.175 MHz of the VGA library comes out at 25.2 MHz, 0.1 % off). 1 % is ten times that, and far below what
+# a clock that was not set shows: the old clock, or none (0 Hz), differs from the one asked for by orders of
+# magnitude, except for an old clock within 1 % of the new one, which cannot be told apart and is not claimed
+# to be. (This is a choice, not a figure from the SDK: the PWM's own rounding is in the board's firmware.)
+CLOCK_TOLERANCE_REL = 0.01
+CLOCK_TOLERANCE_ABS_HZ = 1
+# Below this the SDK clocks with a PIO state machine and not with the PWM. `tt.auto_clocking_freq` then only
+# gives back the value the PIO clock was started with: it is not a measurement, so nothing is compared and
+# no check is claimed (a clock call that raises is still an error).
+PIO_CLOCK_BELOW_HZ = 3
 # The clocks a load may ask for, in Hz. The most is what the board can make, not what looks round: the SDK's
 # `clock_project_PWM` (SDK 3.1.0) runs the RP system clock at twice the asked frequency (it needs a divider of at
 # least 2) and that clock stops at 250 MHz, so 125 MHz is the most. Above it the SDK logs an error and goes on
@@ -83,6 +97,11 @@ class ValidationError(Exception):
 
 class DesignNotFound(Exception):
     pass
+
+
+class ClockNotSet(ReplError):
+    """The design is loaded (the SDK names it as enabled) but the clock the board runs is not the one asked for.
+    A ReplError, so the server answers 502 with the detail, which says what was asked and what runs."""
 
 
 # -- board output parsing (a stray print, interference, or a corrupt board
@@ -419,6 +438,43 @@ __CLOCK____DRIVE__print('enabled')
 """
 
 
+# After the load, when a clock was asked for: the SDK's own call, then what the board says runs (`tt.is_auto_clocking`
+# and `tt.auto_clocking_freq`: the PWM's own frequency, read from the PWM object) as a `clock=` line, with the
+# call's exception if it raised. The design is loaded by then (`tt.shuttle.enabled` names it), so none of this
+# raises: the daemon decides what a clock that was not set means. Below 3 Hz the clock is a PIO clock that gives
+# no measurement, so only the call is made (`actual` null).
+CLOCK_CODE = (
+    "import json\n"
+    "_fo_clock_err = None\n"
+    "try:\n"
+    "    tt.clock_project_PWM(__HZ__)\n"
+    "except Exception as _fo_e:\n"
+    "    _fo_clock_err = type(_fo_e).__name__ + ': ' + str(_fo_e)\n"
+)
+CLOCK_READ_CODE = (
+    "_fo_clock_now = None\n"
+    "try:\n"
+    "    _fo_clock_now = int(tt.auto_clocking_freq) if tt.is_auto_clocking else 0\n"
+    "except Exception as _fo_e:\n"
+    "    _fo_clock_err = _fo_clock_err or 'read-back: ' + type(_fo_e).__name__ + ': ' + str(_fo_e)\n"
+)
+CLOCK_SAY_CODE = "print('clock=' + json.dumps({'error': _fo_clock_err, 'actual': _fo_clock_now}))\n"
+
+
+def clock_code(clock_hz: int | None) -> str:
+    """The board-side steps for the clock of a load, or nothing when none was asked for."""
+    if clock_hz is None:
+        return ""
+    code = CLOCK_CODE.replace("__HZ__", str(int(clock_hz)))
+    if clock_hz >= PIO_CLOCK_BELOW_HZ:
+        return code + CLOCK_READ_CODE + CLOCK_SAY_CODE
+    return code + "_fo_clock_now = None\n" + CLOCK_SAY_CODE
+
+
+def clock_matches(asked: int, actual: int) -> bool:
+    return abs(actual - asked) <= max(CLOCK_TOLERANCE_ABS_HZ, asked * CLOCK_TOLERANCE_REL)
+
+
 def ui_in_guard(indent: int, held: str) -> str:
     """The SDK's contention guard for one ui_in pin, each line indented by `indent` spaces: the pin is made an
     input with the pull-down, and a pin that still reads high is added to the list `held` and skipped. The caller
@@ -501,7 +557,7 @@ def _load_steps(
         steps.append(
             f"_fo_d = binascii.a2b_base64({b64!r})\n_fo_buf[_fo_n:_fo_n + len(_fo_d)] = _fo_d\n_fo_n += len(_fo_d)\n"
         )
-    clock = f"tt.clock_project_PWM({int(clock_hz)})\n" if clock_hz is not None else ""
+    clock = clock_code(clock_hz)
     steps.append(
         LOAD_CODE.replace("__SIZE__", str(len(data)))
         .replace("__SHA256__", repr(hashlib.sha256(data).hexdigest()))
@@ -638,6 +694,29 @@ def _line(lines: list[str], prefix: str, out: str) -> dict | None:
     return reply
 
 
+def _check_clock(name: str, asked: int, reply: dict | None, out: str) -> None:
+    """Raise ClockNotSet when the board's `clock=` line says the SDK did not set `asked`, ReplError when it does
+    not say. The design is loaded in both cases: the message says so."""
+    if reply is None:
+        raise ReplError("the board did not say which clock runs", out)
+    error, actual = reply.get("error"), reply.get("actual")
+    if not (error is None or isinstance(error, str)) or not (
+        actual is None or (isinstance(actual, int) and not isinstance(actual, bool) and actual >= 0)
+    ):  # fmt: skip
+        raise ReplError("the board's clock line is not what the daemon asked for", out)
+    if actual is None and error is None and asked >= PIO_CLOCK_BELOW_HZ:
+        raise ReplError("the board did not say which clock runs", out)
+    runs = "no clock runs" if actual == 0 else (f"{actual} Hz runs" if actual is not None else "what runs is not known")
+    if error is not None:
+        raise ClockNotSet(
+            "the clock was not set", f"asked for {asked} Hz and the SDK failed ({error}); {runs}. {name} is loaded"
+        )
+    if actual is not None and not clock_matches(asked, actual):
+        raise ClockNotSet(
+            "the clock was not set", f"asked for {asked} Hz, the SDK did not set it: {runs}. {name} is loaded"
+        )
+
+
 async def load_design(
     runner: ReplRunner,
     name: str,
@@ -663,6 +742,9 @@ async def load_design(
     released = _line(lines, "released=", outs[-1])
     if released is None:
         raise ReplError("the board did not say which ui_in pins it released", outs[-1])
+    clock = _line(lines, "clock=", outs[-1]) if clock_hz is not None else None
+    if clock_hz is not None:
+        _check_clock(name, clock_hz, clock, outs[-1])
     driven = _line(lines, "ui_in=", outs[-1])
     if driven is None:
         if ui_in is not None and ui_in_mask:  # a drive block was sent: it must have answered
