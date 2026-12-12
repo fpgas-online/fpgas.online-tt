@@ -3,6 +3,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shlex
 from pathlib import Path
 
 import aiohttp
@@ -835,3 +837,22 @@ async def test_enable_refuses_ui_in_for_a_demo_or_an_upload(fpga_client, fake_re
     assert fake_repl.transcript == b""  # never touched the board
     resp = await fpga_client.post(f"/designs/{LIB_ID}/enable", json=body)  # the same body for a library entry
     assert resp.status == 200, await resp.text()
+
+
+async def test_the_readmes_commands_load_a_design_of_your_own(fpga_client, fake_repl, tmp_path):
+    """The README's two curl commands, as they are printed there, with only the port changed."""
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    commands = re.findall(r"^ +(curl .*)$", readme, re.M)
+    assert len(commands) == 2
+    bitstream = (DEMOS / "tt_um_demo_a.bin").read_bytes()
+    (tmp_path / "my_design.bin").write_bytes(bitstream)
+    before, answers = board_tree(fake_repl), []
+    for command in commands:
+        argv = shlex.split(command.replace("http://localhost:8765", str(fpga_client.make_url("")).rstrip("/")))
+        run = await asyncio.create_subprocess_exec(*argv, "--silent", cwd=tmp_path, stdout=asyncio.subprocess.PIPE)
+        out, _ = await asyncio.wait_for(run.communicate(), 20)
+        assert run.returncode == 0, out
+        answers.append(json.loads(out))
+    assert answers[0] == {"name": "my_design", "size": len(bitstream), "evicted": []}
+    assert (answers[1]["enabled"], answers[1]["clock_hz"]) == ("my_design", 10000000)
+    assert fake_repl.loaded[-1][1] == bitstream and board_tree(fake_repl) == before
