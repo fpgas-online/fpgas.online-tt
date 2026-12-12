@@ -32,4 +32,4 @@ if _fo_tt is not None:
         _fo_r['uio_oe'] = int(_fo_tt.uio_oe_pico.value)
         _fo_r['driven'] = [_fo_i for _fo_i in range(8)
                            if _fo_oe >> getattr(_fo_tt.pins, 'ui_in%d' % _fo_i).gpio_num & 1]
-print(json.dumps(_fo_r))
+print('safe=' + json.dumps(_fo_r) + '\n', end='')

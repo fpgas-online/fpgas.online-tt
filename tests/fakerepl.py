@@ -321,9 +321,38 @@ class FakeUiPort:
         self._tt.ui_out = v & 0xFF
 
 
+class FakeProjectConfig:
+    """`UserProjectConfig` of the SDK (ttboard/config/user_config.py, the same in 2.0.4 and 3.1.1): the keys of a
+    config.ini section, `has(key)` and one attribute per key, None when the section has none."""
+
+    opts = ("mode", "start_in_reset", "ui_in", "uio_oe_pico", "uio_in", "clock_frequency", "rp_clock_frequency")
+
+    def __init__(self, section: dict) -> None:
+        for opt in self.opts:
+            setattr(self, opt, section.get(opt))
+
+    def has(self, name: str) -> bool:
+        return getattr(self, name, None) is not None
+
+
+class FakeUserConfig:
+    """`tt.user_config`: the sections of the board's config.ini, as the SDK parsed them at its start. The
+    factory test's has `clock_frequency = 10` and `ui_in = 1` (the SDK's default config.ini)."""
+
+    def __init__(self) -> None:
+        self.sections: dict[str, dict] = {"tt_um_factory_test": {"clock_frequency": 10, "ui_in": 1}}
+
+    def has_project(self, name: str) -> bool:
+        return name in self.sections
+
+    def project(self, name: str) -> FakeProjectConfig:
+        return FakeProjectConfig(self.sections[name])
+
+
 class FakeTT:
     def __init__(self, fos: _FakeOs, loader=None) -> None:
         self.shuttle = FakeShuttle(fos, loader, self)
+        self.user_config = FakeUserConfig()
         self.clock_log: list[int] = []  # every clock_project_PWM call the daemon's code made
         # How the SDK's clock_project_PWM can go wrong (SDK 3.1.0, demoboard.py). `clock_ignored`: the call logs
         # an error and goes on, leaving the old clock (above 125 MHz it does this by itself, see PWM_MAX_HZ).
@@ -420,6 +449,10 @@ class FakeRepl:
     echo_junk: bytes = b""  # bytes "someone else" injects after the banner (interference tests)
     raw_preamble: bytes = DEFAULT_RAW_PREAMBLE  # pre-banner echo a real board sends; tests may override/blow it up
     transcript: bytearray = field(default_factory=bytearray)
+    # The Commander's monitor of uo_out is a timer on the board that prints `tt.uo_out=N` lines, at any moment,
+    # also while a snippet's reply is being written. `monitor`: {where: runs left}, where in "before_ok" (a line
+    # ahead of the raw REPL's OK), "in_stdout" (inside the snippet's output), "in_stderr" (between its two ends).
+    monitor: dict = field(default_factory=dict)
     chip: str = "rp2350"  # "rp2040" or "rp2350": which SIO and SYSINFO registers the board has
 
     def __post_init__(self) -> None:
@@ -557,7 +590,16 @@ class FakeRepl:
                 code, buf = buf.split(b"\x04", 1)
                 code = code.replace(b"\r", b"")
                 out, err = self._run(code.decode("utf-8", "replace"))
-                await self._write(b"OK" + out.encode() + b"\x04" + err.encode() + b"\x04>")
+                noise = {}
+                for where in ("before_ok", "in_stdout", "in_stderr"):
+                    if self.monitor.get(where, 0) > 0:
+                        self.monitor[where] -= 1
+                        noise[where] = b"tt.uo_out=12\r\n"
+                await self._write(
+                    noise.get("before_ok", b"") + b"OK" + noise.get("in_stdout", b"") + out.encode()
+                    + noise.get("in_stdout", b"") + b"\x04"
+                    + noise.get("in_stderr", b"") + err.encode() + b"\x04>"
+                )  # fmt: skip
 
     def soft_reset(self) -> tuple[str, str]:
         """A fresh interpreter: only what the firmware provides survives (here: the sandboxed os and open, and

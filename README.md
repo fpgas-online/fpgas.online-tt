@@ -262,14 +262,28 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   Nothing is written to a file on the board, and the daemon drives none of the
   Pi's GPIOs; the state lasts until the board's SDK starts again (a Commander
   or a visitor that soft-resets the board, which does not close the USB device:
-  hence the look after each visit). `/health` says what happened, in
+  hence the look after each visit; use directly on the Pi, with mpremote or the
+  serial device, does not pass through the daemon and is not seen). After a visit the
+  board is changed only when its clock and `ui_in` are exactly what the SDK itself
+  sets for the factory test on this board (the `config.ini` section of that name,
+  read through the SDK's `tt.user_config`; no `clock_frequency` means a stopped
+  clock, no `ui_in` means 0): a clock or inputs a visitor chose, which the Commander
+  does, are left as they are, and the state says both sets of values. Each look
+  first interrupts a program left running at the prompt (Ctrl-C twice), as the idle
+  display's look does, and takes the reply from the line that starts with `safe=`, so
+  the Commander's `tt.uo_out=N` monitor lines (a timer on the board that keeps
+  running after a closed tab) are not mistaken for it; an exchange that fails because
+  of such a line is tried again after 5 s, three times, before the 10 minutes.
+  `/health` says what happened, in
   `safe_start.state`: `waiting`, `waiting: <why the board's kind is not
   known>`, `board not present`, `not a chip board`, `left: <why>`, `set:
   <what was changed>`, or `failed: <why>` (tried again after 10 minutes, or
   when the board is opened again), with `looked_s_ago` and `looked_after` (the
   last look, and whether it was for the opening of the board or a visit) and
-  `used_since_look`: true when the board was used after the last look, so the
-  state is not known to hold until the next one.
+  `used_since_look`: true while a client is connected and after any use since the
+  last look, so the state is not known to hold until the next one; null when there
+  has been no look for this opening of the board (a reopening alone does not make it
+  true).
 - Until 2026-10 the daemon copied every demo and every upload to the board's
   `/bitstreams` and loaded from there. Boards from that time still hold those
   files; the daemon neither reads nor removes them.
