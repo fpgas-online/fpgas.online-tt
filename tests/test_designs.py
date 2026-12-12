@@ -554,8 +554,9 @@ async def test_enable_reads_library_bin_and_touches_lru(runner, fake_repl, uploa
     library.store(lib, id, sha, data, 1 << 20)
     os.utime(lib / f"{id}.json", (1000, 1000))
     out = await designs.enable_design(runner, id, 25_175_000, DEMOS, uploads, library_dir=lib)
-    assert out == {"enabled": id, "clock_hz": 25_175_000, "clock_hz_actual": 25_250_000, "ui_in": None, "ui_in_mask": 0, "ui_in_driven": [],
-                   "ui_in_held": [], "ui_in_inputs": list(range(8)), "released": []}  # a library load: all eight inputs
+    assert out == {"enabled": id, "clock_hz": 25_175_000, "clock_hz_actual": 25_250_000, "ui_in": None,
+                   "ui_in_mask": 0, "ui_in_driven": [], "ui_in_held": [],
+                   "ui_in_inputs": list(range(8)), "released": []}  # a library load: all eight inputs
     assert fake_repl.loaded == [(f"pi:{id}.bin", data)]
     assert (lib / f"{id}.json").stat().st_mtime > 1000
 
@@ -697,7 +698,8 @@ async def test_load_design_parses_released_driven_held(monkeypatch):
         'ui_in={"driven": [0], "held": []}\r\nenabled\r\n'
     )
     out = await designs.load_design(_Says(said), "x", D, None, ui_in=1, ui_in_mask=1, library=True)
-    assert out == {"clock_actual": None, "released": [0], "ui_in_driven": [0], "ui_in_held": [], "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7]}
+    assert out == {"clock_actual": None, "released": [0], "ui_in_driven": [0], "ui_in_held": [],
+                   "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7]}
     assert parsed == ['{"released": [0], "inputs": [1, 2, 3, 4, 5, 6, 7]}', '{"driven": [0], "held": []}']
     # no drive block: nothing driven, nothing held
     out = await designs.load_design(_Says('released={"released": [], "inputs": []}\r\nenabled\r\n'), "x", D, None)
@@ -730,7 +732,8 @@ async def test_release_reports_two_lists(runner, fake_repl, uploads, lib):
     assert fake_repl._globals["_fo_ui_driven"] == [0]
     outputs, latches = len(fake_repl.tt.made_outputs), len(fake_repl.tt.latch_writes)
     out = await designs.enable_design(runner, id, None, DEMOS, uploads, library_dir=lib, ui_in=1, ui_in_mask=1)
-    assert out == {"enabled": id, "clock_hz": None, "clock_hz_actual": None, "ui_in": 1, "ui_in_mask": 1, "ui_in_driven": [0],
+    assert out == {"enabled": id, "clock_hz": None, "clock_hz_actual": None, "ui_in": 1, "ui_in_mask": 1,
+                   "ui_in_driven": [0],
                    "ui_in_held": [], "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7], "released": [0]}  # fmt: skip
     # bit 0 was discharged (latch 0) and released, then driven again; no other pin was made an output
     assert fake_repl.tt.latch_writes[latches:] == [(0, 0), (0, 1)]

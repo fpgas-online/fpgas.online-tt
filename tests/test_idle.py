@@ -247,7 +247,7 @@ async def test_what_a_run_waited_for_the_board_comes_out_of_its_deadline(
 
     async def load(runner, name, data, clock_hz, *, overall, **kwargs):
         left.append(overall)
-        return {"released": [], "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": []}
+        return {"clock_actual": None, "released": [], "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": []}
 
     monkeypatch.undo()
     monkeypatch.setattr(designs, "load_design", load)

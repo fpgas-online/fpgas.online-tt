@@ -339,8 +339,9 @@ async def test_designs_list_enable_and_upload_flow_never_changes_a_file_on_the_b
 
     resp = await fpga_client.post("/designs/tt_um_demo_a/enable", json={"clock_hz": 100})
     assert resp.status == 200
-    assert await resp.json() == {"enabled": "tt_um_demo_a", "clock_hz": 100, "clock_hz_actual": 100, "ui_in": None, "ui_in_mask": 0,
-                                 "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": [], "released": []}
+    assert await resp.json() == {"enabled": "tt_um_demo_a", "clock_hz": 100, "clock_hz_actual": 100, "ui_in": None,
+                                 "ui_in_mask": 0, "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": [],
+                                 "released": []}
     assert (await fpga_client.post("/designs/nope/enable")).status == 404
     assert (await fpga_client.post("/designs/custom/enable")).status == 404  # on the board only: not a design
 

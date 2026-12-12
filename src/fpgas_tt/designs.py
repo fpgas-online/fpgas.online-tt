@@ -688,7 +688,8 @@ async def enable_design(
     if stamp is not None and given is not None:
         # only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded
         await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
-    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in, "ui_in_mask": ui_in_mask,
+    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
+            "ui_in_mask": ui_in_mask,
             "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
             "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
 

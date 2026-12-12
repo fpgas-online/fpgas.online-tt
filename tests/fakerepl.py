@@ -196,7 +196,7 @@ def sdk_best_rp2040_freq(freq: int, max_rp2040_freq: int = 133_000_000) -> int:
         raise ValueError("Requested frequency too high")
     if freq <= 48_000_000 // (2**24 - 1):
         raise ValueError("Requested frequency too low")
-    best_freq, best_fracdiv, best_div = 0, 2000000000, 0
+    best_freq, best_fracdiv = 0, 2000000000
     rp2040_freq = min(max_rp2040_freq, freq * (2**24 - 1))
     if rp2040_freq > 136_000_000:
         rp2040_freq = (rp2040_freq // 2_000_000) * 2_000_000
@@ -213,7 +213,7 @@ def sdk_best_rp2040_freq(freq: int, max_rp2040_freq: int = 133_000_000) -> int:
         if freq == rp2040_freq // pwm_divisor:
             return rp2040_freq
         elif fracdiv < best_fracdiv:
-            best_fracdiv, best_freq, best_div = fracdiv, rp2040_freq, pwm_divisor
+            best_fracdiv, best_freq = fracdiv, rp2040_freq
         rp2040_freq = next_rp2040_freq
     return best_freq
 
