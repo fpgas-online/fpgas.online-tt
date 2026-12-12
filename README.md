@@ -375,8 +375,8 @@ all releases (every 15 min, or on demand) and pulls any new
 
 The version is derived from `git describe` by `packaging/deb-version.py`: a
 `vX.Y` tag on `main` gives `X.Y`; each commit after it gives `X.Y.postN`.
-Without a version tag in the checkout the build fails (`git fetch --tags`). To start a new series, push an
-annotated `vX.Y` tag on `main` over SSH — that becomes the version base; the
+Without a version tag in the checkout the build fails; `git fetch --tags` gets
+the tags. To start a new series, push an annotated `vX.Y` tag on `main` over SSH — that becomes the version base; the
 workflow then uploads to the corresponding release.
 
 `pyproject.toml`'s static `version = "0.1.0"` is unrelated to the deb

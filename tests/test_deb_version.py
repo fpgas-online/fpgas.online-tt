@@ -207,6 +207,8 @@ def test_shallow_clone_fails_loudly_instead_of_wrong_version(tmp_path):
     _init_repo(origin)
     for i in range(5):
         _commit(origin, f"commit {i}")
+    # A tag the shallow clone has too: without the check, git describe would answer.
+    subprocess.run(["git", "-C", str(origin), "tag", "v0.0"], check=True)
 
     shallow = tmp_path / "shallow-clone"
     subprocess.run(
@@ -221,8 +223,7 @@ def test_shallow_clone_fails_loudly_instead_of_wrong_version(tmp_path):
     assert result.returncode != 0, (
         f"expected non-zero exit on a shallow clone, got stdout={result.stdout!r}"
     )
-    assert "0.0.post1" not in result.stdout
-    assert "shallow" in result.stderr.lower()
+    assert "shallow git clone" in result.stderr
 
 
 def test_without_a_history_the_build_fails(tmp_path):
