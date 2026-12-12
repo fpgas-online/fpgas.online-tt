@@ -91,24 +91,19 @@ def test_only_stdlib_imports():
 def test_version_is_a_valid_debian_version_string(tmp_path):
     repo = tmp_path / "repo"
     _init_repo(repo)
+    subprocess.run(["git", "-C", str(repo), "tag", "v0.0"], check=True)
     _commit(repo, "commit 1")
     printed = _run_in_repo(repo).stdout.strip()
     assert _DEBIAN_VERSION_RE.match(printed), printed
 
 
-def test_no_tag_falls_back_to_commit_count(tmp_path):
-    """With no vX.Y.Z tag at all the version is 0.0.post<commit count>."""
+def test_without_a_version_tag_the_build_fails(tmp_path):
+    """It counted the commits instead: wrong whenever the tags were not fetched."""
     repo = tmp_path / "tagless-repo"
     _init_repo(repo)
-    for i in range(2):
-        _commit(repo, f"commit {i}")
-    n = int(
-        subprocess.run(
-            ["git", "-C", str(repo), "rev-list", "--count", "HEAD"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-    )
-    assert _run_in_repo(repo).stdout.strip() == f"0.0.post{n}"
+    result = _run_in_repo(repo, check=False)
+    assert result.returncode == 1 and result.stdout == ""
+    assert "No names found" in result.stderr and "git fetch --tags" in result.stderr
 
 
 def test_at_tag_gives_bare_version(tmp_path):
@@ -207,12 +202,7 @@ def test_debs_tag_does_not_affect_version(tmp_path):
 
 
 def test_shallow_clone_fails_loudly_instead_of_wrong_version(tmp_path):
-    """A shallow clone must FAIL, not silently emit a truncated 0.0.post1.
-
-    Regression test for the bug where ``git rev-list --count HEAD`` returns 1
-    in a ``--depth 1`` clone, producing a badly wrong version that looks like
-    a downgrade from previously published releases.
-    """
+    """A shallow clone does not have the history that the version comes from."""
     origin = tmp_path / "origin"
     _init_repo(origin)
     for i in range(5):
@@ -235,11 +225,10 @@ def test_shallow_clone_fails_loudly_instead_of_wrong_version(tmp_path):
     assert "shallow" in result.stderr.lower()
 
 
-def test_without_a_history_the_build_fails_with_gits_message(tmp_path):
+def test_without_a_history_the_build_fails(tmp_path):
     """It printed 0.0 and succeeded: apt never installs that over a published version (issue 35)."""
     repo = tmp_path / "empty"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     result = _run_in_repo(repo, check=False)
-    assert result.returncode == 1
-    assert result.stdout == ""
-    assert "cannot count the commits" in result.stderr and "HEAD" in result.stderr
+    assert result.returncode == 1 and result.stdout == ""
+    assert "git describe finds no version tag" in result.stderr

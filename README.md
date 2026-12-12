@@ -374,8 +374,8 @@ all releases (every 15 min, or on demand) and pulls any new
   idempotent). Also runs on `v*` tag pushes and `workflow_dispatch`.
 
 The version is derived from `git describe` by `packaging/deb-version.py`: a
-`vX.Y` tag on `main` gives `X.Y`; each commit after it gives `X.Y.postN`;
-with no tag yet, `0.0.post<commit count>`. To start a new series, push an
+`vX.Y` tag on `main` gives `X.Y`; each commit after it gives `X.Y.postN`.
+Without a version tag in the checkout the build fails (`git fetch --tags`). To start a new series, push an
 annotated `vX.Y` tag on `main` over SSH — that becomes the version base; the
 workflow then uploads to the corresponding release.
 
