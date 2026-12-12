@@ -250,7 +250,8 @@ async def test_the_health_endpoint_says_what_the_safe_start_did(bridge, fake_rep
     app["safe"] = safe.SafeStart(app)
     client = await aiohttp_client(app)
     body = await (await client.get("/health")).json()
-    assert body["safe_start"] == {"state": "waiting"}
+    assert body["safe_start"] == {"state": "waiting", "looked_s_ago": None, "looked_after": None,
+                                  "used_since_look": False}
 
 
 async def test_ui_in_is_never_driven_high_and_ui_in0_is_driven_first(bridge, fake_repl, tmp_path, settled):
@@ -335,3 +336,182 @@ def test_safe_code_byte_identical(retry):
     snapshot = Path(__file__).parent / "data" / f"safe_code_retry_{str(retry).lower()}.txt"
     assert safe.safe_code(retry) == snapshot.read_text()
     assert designs.ui_in_guard(12, "_fo_r['held']") in safe.safe_code(retry)
+
+
+# -- one more look after each visit (issue 31): a soft reset by a visitor undoes the safe state without closing the
+# device, so when the last client has gone and the board has been quiet, the board is looked at once more --
+def a_visit(app) -> None:
+    """Somebody used the board and has left; it has been quiet for longer than the idle display's quiet time."""
+    app["activity"].touch()
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1
+
+
+async def made_safe_once(bridge, fake_repl, tmp_path, who=lambda: IS_OTHER):
+    chip_sdk_started(fake_repl)
+    app = an_app(bridge, tmp_path, who)
+    start = safe.SafeStart(app)
+    assert (await start.step()).startswith("set: ")
+    return app, start
+
+
+async def test_a_visitor_who_soft_resets_the_board_and_leaves_has_it_made_safe_again(
+    bridge, fake_repl, tmp_path, settled
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    tt = fake_repl.tt
+    chip_sdk_started(fake_repl)  # the visitor's soft reset: the SDK's start state again, the device still open
+    app["activity"].touch()  # the visit; the last client has just left
+    said = bytes(fake_repl.transcript)
+    await start.step()
+    assert bytes(fake_repl.transcript) == said and tt.clock_hz == 10  # not before it has been quiet for a while
+    health = start.health()
+    assert health["used_since_look"] is True  # and /health does not claim the safe state is still there
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1
+    assert (await start.step()) == SET.format(read=1, oe=0)
+    assert (tt.clock_hz, tt.ui_in.value, driven(tt)) == (0, 0, list(range(8)))
+    health = start.health()
+    assert health["state"].startswith("set: ") and health["looked_after"] == "visit"
+    assert health["used_since_look"] is False and 0 <= health["looked_s_ago"] < 5
+
+
+async def test_a_project_a_visitor_selected_is_left_alone(bridge, fake_repl, tmp_path, settled):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    tt = fake_repl.tt
+    tt.shuttle.enabled = type("D", (), {"name": "tt_um_visitors"})()
+    tt.ui_in.value, tt.clock_hz = 5, 1000
+    a_visit(app)
+    assert await start.step() == "left: tt_um_visitors is enabled"
+    assert (tt.ui_in.value, tt.clock_hz) == (5, 1000)
+    assert start.health()["looked_after"] == "visit"
+
+
+async def test_a_mode_a_visitor_chose_is_left_alone(bridge, fake_repl, tmp_path, settled):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    fake_repl.tt.mode_str = "ASIC_MANUAL_INPUTS"
+    a_visit(app)
+    assert await start.step() == "left: the board is in ASIC_MANUAL_INPUTS mode"
+    assert fake_repl.tt.clock_hz == 10 and fake_repl.tt.ui_in.value == 1
+
+
+async def test_a_factory_test_a_visitor_left_with_the_clock_stopped_is_left_alone(
+    bridge, fake_repl, tmp_path, settled
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    fake_repl.tt.clock_hz = 0  # the visitor stopped it: not the SDK's start state
+    a_visit(app)
+    assert await start.step() == "left: the factory test is not being clocked (not the SDK's start state)"
+    assert fake_repl.tt.ui_in.value == 1
+
+
+async def test_each_visit_gets_one_look_and_the_board_is_not_polled(bridge, fake_repl, tmp_path, settled):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    for visit in range(2):
+        chip_sdk_started(fake_repl)
+        a_visit(app)
+        assert (await start.step()).startswith("set: "), visit
+        said = bytes(fake_repl.transcript)
+        for _ in range(3):  # nobody uses the board: no more looks
+            await start.step()
+        assert bytes(fake_repl.transcript) == said
+
+
+async def test_a_visitor_who_comes_back_during_the_wait_is_not_looked_at_until_the_next_quiet(
+    bridge, fake_repl, tmp_path, settled
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    app["activity"].touch()  # the first visit's last client leaves
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT - 5  # nearly quiet enough
+    client = object()
+    app["websockets"].add(client)  # a client connects again
+    app["activity"].touch()
+    said = bytes(fake_repl.transcript)
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1  # however long it stays
+    await start.step()
+    assert bytes(fake_repl.transcript) == said and fake_repl.tt.clock_hz == 10  # never while a client is there
+    app["websockets"].discard(client)
+    app["activity"].touch()  # it leaves: a new quiet time starts
+    await start.step()
+    assert bytes(fake_repl.transcript) == said
+    app["activity"].last -= idle.IDLE_AFTER_DEFAULT + 1
+    assert (await start.step()).startswith("set: ")
+
+
+@pytest.mark.parametrize("busy", ["repl", "taken"])
+async def test_a_visit_is_not_looked_at_while_the_board_is_taken_by_something_else(
+    bridge, fake_repl, tmp_path, settled, busy
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    a_visit(app)
+    said = bytes(fake_repl.transcript)
+    if busy == "taken":
+        app["taken"].take()
+    else:
+        await app["repl"]._lock.acquire()
+    await start.step()
+    assert bytes(fake_repl.transcript) == said and start.state.startswith("set: ")  # nothing said, nothing changed
+    if busy == "taken":
+        app["taken"].release()
+    else:
+        app["repl"]._lock.release()
+    assert (await start.step()).startswith("set: ") and fake_repl.tt.clock_hz == 0
+
+
+async def test_an_exchange_that_fails_after_a_visit_is_said_and_tried_again_later_not_at_once(
+    bridge, fake_repl, tmp_path, settled, monkeypatch
+):
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    a_visit(app)
+    with monkeypatch.context() as m:
+        m.setattr(type(fake_repl.tt), "clock_project_stop", lambda self: None)  # the clock keeps running
+        assert (await start.step()).startswith("failed: the board did not take the safe state")
+        said = bytes(fake_repl.transcript)
+        for _ in range(3):
+            assert (await start.step()).startswith("failed: ")
+        assert bytes(fake_repl.transcript) == said  # not polled
+    assert start.health()["looked_after"] == "visit" and start.health()["used_since_look"] is True
+    start._retry = (start._retry[0], 0.0)  # FAILED_WAIT has passed
+    assert (await start.step()).startswith("set: ") and fake_repl.tt.clock_hz == 0
+    assert start.health()["used_since_look"] is False
+
+
+async def test_a_visit_to_a_board_that_is_not_a_chip_board_changes_nothing(bridge, fake_repl, tmp_path, settled):
+    chip_sdk_started(fake_repl)
+    app = an_app(bridge, tmp_path, lambda: IS_FPGA)
+    start = safe.SafeStart(app)
+    assert await start.step() == "not a chip board"
+    a_visit(app)
+    assert await start.step() == "not a chip board" and fake_repl.transcript == b""
+
+
+async def test_a_visitor_who_was_there_first_is_looked_at_after_leaving(bridge, fake_repl, tmp_path, settled):
+    chip_sdk_started(fake_repl)
+    app = an_app(bridge, tmp_path, lambda: IS_OTHER)
+    start = safe.SafeStart(app)
+    client = object()
+    app["websockets"].add(client)
+    assert await start.step() == "left: the board was in use first"
+    app["websockets"].discard(client)
+    a_visit(app)  # the visitor leaves
+    assert (await start.step()).startswith("set: ")
+
+
+async def test_the_board_is_taken_for_the_look_after_a_visit_as_at_the_start(
+    bridge, fake_repl, tmp_path, settled, monkeypatch
+):
+    """A visitor who connects during the look is held, not bridged, as during the start-up look (`Taken`)."""
+    app, start = await made_safe_once(bridge, fake_repl, tmp_path)
+    chip_sdk_started(fake_repl)
+    a_visit(app)
+    real, seen = app["repl"].exec, []
+
+    async def exec_(*args, **kwargs):
+        seen.append(app["taken"].taken)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(app["repl"], "exec", exec_)
+    assert (await start.step()).startswith("set: ") and seen == [True] and not app["taken"].taken

@@ -1,5 +1,5 @@
-"""Put a board with a Tiny Tapeout chip into a safe state, in its RAM, when the daemon starts and when the board
-comes back.
+"""Put a board with a Tiny Tapeout chip into a safe state, in its RAM, when the daemon starts, when the board
+comes back, and after each visit.
 
 fpgas.online-test-designs issue #181: at every start the SDK (2.0.4) loads its default project, the chip's
 ``tt_um_factory_test``, with the board's own ``config.ini`` section for it: ``clock_frequency = 10`` and
@@ -22,23 +22,35 @@ is, and is driven only if it then reads low, ``ui_in[0]`` first (with it low the
 input and said. Which pins are driven is read back from the chip's GPIO_OE (``rpregs.GPIO_OE_EXPR``, chosen by
 SYSINFO PART), not from the SDK. Nothing
 is written to a file on the board (Tim, 2026-10-05); the state lasts until the board's SDK
-starts again.
+starts again, which a visitor's soft reset does without closing the USB device (fpgas.online-tt issue 31, seen
+on a TT06 board on 12 December 2026): the safe state is then gone and the SDK's start state is back.
 
 The rules:
 
 * Only on a board the boot check's report says carries a Tiny Tapeout chip (`identity.OTHER`). An FPGA board,
   and a board whose kind is not known yet, are left alone; the second is looked at again.
-* Once each time the board is opened: at the daemon's start (which follows every boot check, which stops and
-  starts the daemon) and when the board comes back after it was unplugged, reset or power-cycled; and only after
-  ``SETTLE`` quiet seconds from then, so a board whose SDK is still starting is not interrupted.
-* Only when nobody else is using the board. A visitor who connects in that time, or first, has the board as they
-  find it: the daemon does not change it for that opening of the board.
+* When the board is opened: at the daemon's start (which follows every boot check, which stops and starts the
+  daemon) and when the board comes back after it was unplugged, reset or power-cycled; and only after ``SETTLE``
+  quiet seconds from then, so a board whose SDK is still starting is not interrupted.
+* After each visit: once more, when somebody has used the board since the last look (a client, a Run, an upload:
+  ``idle.Activity``, the notion the idle display uses) and nobody has for the idle display's quiet time (its
+  ``--idle-after``, 60 s by default) with no client connected. One look after each visit, not a poll: nothing is
+  asked of a board that was not used.
+* Only when nobody else is using the board: never while a client is connected, a REPL exchange runs, or the board
+  is taken by the idle display. (The boot check stops this daemon while it has the board.) A visitor who connects
+  in the settle time, or first, has the board as they find it for that opening of the board, and is looked at
+  after leaving like any other. A visitor who connects while the daemon asks is held, not bridged, until it has
+  finished (``Taken``): the same as at the start.
 * Only the SDK's start state is changed: ``tt_um_factory_test`` enabled, in ASIC_RP_CONTROL mode, and clocked.
   Any other project or mode, a factory test that is not being clocked (a visitor's, or a board already made safe),
-  or a board without the SDK's ``tt`` object, is left as it is.
-* An exchange that failed is tried again after ``FAILED_WAIT`` seconds, or at once when the board is opened again.
-  That try acts on a factory test that is not being clocked too, because the failed try may have stopped the clock
-  itself. A visitor who connected in the meantime still has the board as they found it.
+  or a board without the SDK's ``tt`` object, is left as it is, and the look says so.
+* An exchange that failed is tried again after ``FAILED_WAIT`` seconds (for a visit once it is quiet then), or at
+  once when the board is opened again. That try acts on a factory test that is not being clocked too, because the
+  failed try may have stopped the clock itself. A visitor who connected in the meantime still has the board as
+  they found it.
+* /health's ``safe_start`` says what the last look found or did (``state``), how long ago (``looked_s_ago``), for
+  which reason (``looked_after``: ``opening`` or ``visit``), and whether the board has been used since
+  (``used_since_look``: then the state is no longer known to hold, until the next look).
 """
 
 from __future__ import annotations
@@ -160,12 +172,23 @@ class SafeStart:
         # "not a chip board", "left: <why>", "set: <what changed>", "failed: <why>".
         self.state = "waiting"
         self._done_for: int | None = None  # the opening of the board (bridge.opens) this is settled for
+        self._visit: float | None = None  # idle.Activity.last as of the last look: a later one is a visit to look at
+        self._looked: tuple[float, str] | None = None  # when the board was last asked, and why
         self._seen: tuple[int, float] | None = None  # the opening last seen, and when it was first seen
         self._retry: tuple[int, float] | None = None  # after a failure: the opening, and when to try again
         self._task: asyncio.Task | None = None
 
     def health(self) -> dict:
-        return {"state": self.state}
+        looked = self._looked
+        return {"state": self.state,
+                "looked_s_ago": None if looked is None else int(time.monotonic() - looked[0]),
+                "looked_after": None if looked is None else looked[1],
+                "used_since_look": self._visit is not None and self._app["activity"].last != self._visit}  # fmt: skip
+
+    def _after(self) -> float:
+        """The quiet time after a visit: the idle display's, whether or not it runs on this board."""
+        shown = self._app["idle"]
+        return shown.after if shown is not None else idle.IDLE_AFTER_DEFAULT
 
     def _look(self) -> int | None:
         """The opening of the board to set the safe state for now, or None with `self.state` saying why not.
@@ -179,18 +202,27 @@ class SafeStart:
         now = time.monotonic()
         if self._seen is None or self._seen[0] != opens:
             self._seen = (opens, now)
-        if self._done_for == opens or (self._retry is not None and self._retry[0] == opens and now < self._retry[1]):
+        settled = self._done_for == opens
+        stamp = app["activity"].last
+        if settled and stamp == self._visit:
+            return None  # nobody has used the board since it was looked at
+        if self._retry is not None and self._retry[0] == opens and now < self._retry[1]:
             return None
         who = app["identify"]()
         if who.kind == identity.UNKNOWN:
             self.state = f"waiting: {who.reason}"
             return None
         if who.kind != identity.OTHER:
-            self._done_for = opens
+            self._done_for, self._visit = opens, stamp
             self.state = "not a chip board"
             return None
-        if app["websockets"] or app["repl"].busy or app["taken"].taken:
-            self._done_for = opens  # the board is a visitor's as they found it
+        busy = app["websockets"] or app["repl"].busy or app["taken"].taken
+        if settled:  # a visit: looked at once the board is quiet, state and all left as they are until then
+            if busy or now - stamp < self._after():
+                return None
+            return opens
+        if busy:
+            self._done_for, self._visit = opens, stamp  # the board is a visitor's as they found it
             self.state = "left: the board was in use first"
             return None
         if now - self._seen[1] < SETTLE:
@@ -205,20 +237,25 @@ class SafeStart:
         if opens is None:
             return self.state
         taken = app["taken"]
+        stamp = app["activity"].last  # the use this look is for; one that comes meanwhile is looked at after it
+        why = "visit" if self._done_for == opens else "opening"
         taken.take()
         try:
             async with asyncio.timeout(TAKEN_LIMIT):
                 retry = self._retry is not None and self._retry[0] == opens
                 out = await app["repl"].exec(safe_code(retry), timeout=ASK_TIMEOUT, overall=ASK_TIMEOUT)
+            self._looked = (time.monotonic(), why)
             self.state = outcome(designs._parse_json(out), retry)
-            self._done_for = opens
+            self._done_for, self._visit = opens, stamp
             self._retry = None
             log.info("safe start: %s", self.state)
         except (ReplBusy, ReplNoBoard):
             self.state = "board not present" if not app["bridge"].present else "waiting"
         except TimeoutError:
+            self._looked = (time.monotonic(), why)
             self._failed(opens, ReplError("the board did not answer in time"))
         except ReplError as exc:
+            self._looked = (time.monotonic(), why)
             self._failed(opens, exc)
         finally:
             taken.release()

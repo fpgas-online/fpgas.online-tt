@@ -18,7 +18,8 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   "vid_pid": str|null, "usb_serial": str|null, "chip": str|null},
   "kind": "fpga"|"other"|"unknown", "kind_reason": str, "clients": int,
   "idle_display": {"design": str, "state": str}|null,
-  "safe_start": {"state": str}|null,
+  "safe_start": {"state": str, "looked_s_ago": int|null, "looked_after": "opening"|"visit"|null,
+  "used_since_look": bool}|null,
   "uptime_s": int, "version": str}`. `vid_pid` is the board's USB
   `idVendor:idProduct` and `usb_serial` its USB serial number (the value on
   the board's label), both read from sysfs (`null` if the device is not a USB
@@ -240,10 +241,12 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   with `ui_in[0]` high the factory test drives its counter onto `uio`. The
   Pmod HAT makes one net of each of `ui_in[1:3]` and `uio[1:3]` (HAT JA2-4
   and JB2-4 are the same Pi GPIOs), so the RP2040 and the chip drive against
-  each other there. Once each time the board is opened (the daemon's start,
+  each other there. When the board is opened (the daemon's start,
   which follows every boot check, and a board that comes back after it was
-  unplugged, reset or power-cycled), after 30 quiet seconds, and only when
-  nobody is using it, the daemon stops the project clock (its pin
+  unplugged, reset or power-cycled), after 30 quiet seconds, and after each
+  visit (somebody used the board, and none has for the idle display's quiet
+  time, 60 s by default, with no client connected: one look, not a poll), and
+  only when nobody is using it, the daemon stops the project clock (its pin
   released), releases the RP2040's `uio` pins (`uio_oe_pico` 0) and drives
   `ui_in` to 0. It sets `ui_in`'s direction too, not only its value: the
   boot check's wiring test leaves the ui_in pins as inputs with no pull
@@ -255,13 +258,18 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   `ASIC_RP_CONTROL`); any other project or mode, a factory test that is not
   being clocked, an FPGA board and a board without the SDK are left alone,
   and a visitor who came first, or while it waited, has the board as they
-  found it. Nothing is written to a file on the board, and the daemon drives
-  none of the Pi's GPIOs; the state lasts until the board's SDK starts again
-  (a Commander that soft-resets the board). `/health` says what happened, in
+  found it for that opening of the board (it is looked at after it has left).
+  Nothing is written to a file on the board, and the daemon drives none of the
+  Pi's GPIOs; the state lasts until the board's SDK starts again (a Commander
+  or a visitor that soft-resets the board, which does not close the USB device:
+  hence the look after each visit). `/health` says what happened, in
   `safe_start.state`: `waiting`, `waiting: <why the board's kind is not
   known>`, `board not present`, `not a chip board`, `left: <why>`, `set:
   <what was changed>`, or `failed: <why>` (tried again after 10 minutes, or
-  when the board is opened again).
+  when the board is opened again), with `looked_s_ago` and `looked_after` (the
+  last look, and whether it was for the opening of the board or a visit) and
+  `used_since_look`: true when the board was used after the last look, so the
+  state is not known to hold until the next one.
 - Until 2026-10 the daemon copied every demo and every upload to the board's
   `/bitstreams` and loaded from there. Boards from that time still hold those
   files; the daemon neither reads nor removes them.

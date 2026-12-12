@@ -15,7 +15,7 @@ board plus a health endpoint. Design spec:
 - `src/fpgas_tt/designs.py` — list and load the Pi's designs (a demo first, then a library entry, then an upload) and keep uploads
 - `src/fpgas_tt/library.py` — the VGA library's cache in `--library-dir`: `<id>.bin` + `<id>.json` (`id`, `bin_sha256`, `bin_bytes` only), LRU by the `.json`'s mtime under `--library-max-bytes` (env `FPGAS_TT_LIBRARY_MAX_BYTES`, else 16 MiB), orphans removed under `_LIBRARY_LOCK`; imports nothing from `designs`, never touches uploads
 - `src/fpgas_tt/idle.py` — the idle display: a moving design streamed into an FPGA board nobody is using
-- `src/fpgas_tt/safe.py` — the safe state of a chip board, set in its RAM at the daemon's start (issue #181)
+- `src/fpgas_tt/safe.py` — the safe state of a chip board, set in its RAM at the daemon's start and after each visit (issues #181, #31)
 - `tests/` — pytest; a pty stands in for the board
 - `nfpm.yaml`, `debian/`, `bin/`, `packaging/deb-version.py` — deb packaging (arch all); rolling release, version from `git describe`, published on every green CI run on `main` (see README.md "Releases (rolling)")
 
