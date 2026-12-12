@@ -9,7 +9,27 @@ afterwards is what the SDK's ``tt.shuttle.<design>.enable()`` leaves (``tt.shutt
 design), and no file is involved. The files an older daemon copied to the board's /bitstreams are left
 alone: not read, not removed.
 
-Board-side facts (TT SDK 3.1.0, FPGA breakout): ``tt.shuttle.enable(design)`` resets the pins, records
+Clocks. A load ends in the SDK applying the design's clock: the one the load gave, or BitStream's default of 100 Hz
+when it gave none. A design whose name has a section of its own in the board's config.ini gets that section's
+clock_frequency instead (``tt_um_factory_test`` has 10 Hz there), or, when the section has none, no clock at all
+(the SDK stops it): so what runs after a load without a clock_hz is 100 Hz or what the section says. A demo or
+library design gets the clock of the request and nothing else. An upload keeps the clock it was last loaded with
+successfully, in the daemon's memory: no file, on the Pi or the board. Uploads are lost at a
+reboot of the Pi anyway, and a restart of the daemon without a reboot forgets the clocks and keeps the uploads.
+``GET /designs`` gives it as ``clock_hz`` (null: none was given), an enable without one uses it, an enable with
+one uses that and keeps it once the load has succeeded, and only if the upload is still the file that was loaded.
+It names the upload file by its inode, mtime and size, so it is never given to another upload of the name: a new
+upload (or one removed to make room) has none, and an upload that failed to replace the old one leaves the old
+design and its clock as they were. A clock is at most CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make).
+After the SDK's clock call the board says what clock the SDK reports (``tt.auto_clocking_freq``): that is the
+answer's ``clock_hz_actual``, and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a mismatch,
+or a clock call that raised, is ClockNotSet (502 "clock not set"). The design is loaded then and
+`tt.shuttle.enabled` names it, the ui_in pins are driven as for any load, and nothing is kept, so the next load
+needs no power cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there and
+``clock_hz_actual`` is null.
+
+Board-side facts (TT SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same; FPGA breakout):
+``tt.shuttle.enable(design)`` resets the pins, records
 ``tt.shuttle.enabled`` and calls ``ttboard.fpga.fabricfoxv2.spi_transferPIO(design.file)``, which opens that
 path with the module's ``open`` and reads 128 bytes at a time; ``tt.clock_project_PWM(hz)`` sets the clock. The
 SDK's ``tt`` object exists only after the board's own main.py has run: a raw-REPL soft reset (mpremote, the
@@ -61,6 +81,32 @@ IDLE_NAME = "idle_display"
 # Ruling BA: ui_in pins are tied to uio on the Welland HAT, so only a library entry, whose mask the harness
 # published, may have them driven.
 UI_IN_LIBRARY_ONLY = "ui_in is only for VGA library designs"
+# A clock is read back after the SDK has set it, and must be what was asked for within this tolerance: the larger
+# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1.5 % of the clock. The SDK
+# cannot make every clock exactly (SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same). It picks the
+# RP system clock in steps of 1 MHz, and of 2 MHz above 136 MHz (`_get_best_rp2040_freq`). Above 68 MHz the only
+# divisor is 2, so the system clock is twice the clock rounded down to a 2 MHz step and the clock made is up to
+# 1 MHz lower: (f - 68 MHz) / f for f between 68 and 69 MHz, at most 1/69 = 1.449 % (68.9 MHz runs at 68 MHz).
+# Below 68 MHz the search can land lower or higher, by up to 0.8 % (25.175 MHz runs at 25.25 MHz). The test in
+# tests/test_designs.py runs the SDK's arithmetic (copied into tests/fakerepl.py) over 20 000 clocks and every
+# clock from 68 to 70 MHz and checks both bounds. 1.5 % is above the worst case, and far below what a clock that
+# was not set shows (the old clock, or none, differs by orders of magnitude), except for an old clock within
+# 1.5 % of the new one, which cannot be told apart and is not claimed to be.
+CLOCK_TOLERANCE_REL = 0.015
+CLOCK_TOLERANCE_ABS_HZ = 1
+# Below this the SDK clocks with a PIO state machine and not with the PWM. `tt.auto_clocking_freq` then only
+# gives back the value the PIO clock was started with: it is not a measurement, so nothing is compared and
+# no check is claimed (a clock call that raises is still an error).
+PIO_CLOCK_BELOW_HZ = 3
+# The clocks a load may ask for, in Hz. The most is what the board can make, not what looks round: the SDK's
+# `clock_project_PWM` (SDK 3.1.0) runs the RP system clock at twice the asked frequency (it needs a divider of at
+# least 2) and that clock stops at 250 MHz, so 125 MHz is the most. Above it the SDK logs an error and goes on
+# with whatever clock it had (or none): it neither raises nor says so, so the daemon refuses such a clock
+# before it touches the board. Nothing in this repository checks a demo's or a library entry's own clock (the
+# demo index's `clock_hz` is only listed, the library's metadata is the site's); the clock of a load is checked
+# here, whoever asked for it. The demos' own clocks come from their packages, not from this repository.
+CLOCK_HZ_MIN, CLOCK_HZ_MAX = 1, 125_000_000
+
 
 class ValidationError(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
@@ -70,6 +116,11 @@ class ValidationError(Exception):
 
 class DesignNotFound(Exception):
     pass
+
+
+class ClockNotSet(ReplError):
+    """The design is loaded (the SDK names it as enabled) but the clock the board runs is not the one asked for.
+    A ReplError, so the server answers 502 with the detail, which says what was asked and what runs."""
 
 
 # -- board output parsing (a stray print, interference, or a corrupt board
@@ -104,9 +155,12 @@ def load_demo_index(demos_dir: Path) -> dict[str, dict]:
     return out
 
 
-def _meta(name: str, demos: dict[str, dict], library_sizes: dict[str, int]) -> dict:
+def _meta(
+    name: str, demos: dict[str, dict], library_sizes: dict[str, int], upload_clocks: dict[str, int | None]
+) -> dict:  # fmt: skip
     """A listed design. `name` is a demo when the demo is really here (design_names), else a library entry,
-    else an upload. A library entry has an upload's "unknown" placeholders, plus its size: its real metadata
+    else an upload, whose `clock_hz` is the one it was last loaded with (None: none was given). A library entry
+    has an upload's "unknown" placeholders, plus its size: its real metadata
     is in the site's copy of the library index, never here."""
     d = demos.get(name)
     if d is not None:
@@ -116,7 +170,7 @@ def _meta(name: str, demos: dict[str, dict], library_sizes: dict[str, int]) -> d
                "clock_hz": None, "pinout": {}}
     if name in library_sizes:
         return {**unknown, "source": "library", "size": library_sizes[name]}
-    return {**unknown, "source": "upload"}
+    return {**unknown, "source": "upload", "clock_hz": upload_clocks.get(name)}
 
 
 # -- validation --
@@ -154,6 +208,37 @@ def _demo_file(demos_dir: Path, name: str) -> Path:
 
 def _upload_file(uploads_dir: Path, name: str) -> Path:
     return Path(uploads_dir) / f"{name}.bin"
+
+
+# The clocks the uploads were last loaded with, in memory (see the module text): (uploads dir, name) -> (the upload
+# file's `_stamp`, Hz). An entry whose stamp is not the file's now is another upload's, and is never read.
+_CLOCKS: dict[tuple[str, str], tuple[tuple[int, int, int], int]] = {}
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    """Which file `path` is (inode, mtime, size): a new upload under the same name is a new file."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def read_clock(uploads_dir: Path, name: str) -> int | None:
+    """The clock upload `name` was last loaded with, in Hz, or None when none was kept for this very file."""
+    kept = _CLOCKS.get((str(uploads_dir), name))
+    if kept is None or kept[0] != _stamp(_upload_file(uploads_dir, name)):
+        return None
+    return kept[1]
+
+
+def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> None:
+    """Keep `hz` as the clock of upload `name`. With `stamp` (from `_read_design`) only if the upload is still the
+    file that was loaded; without an upload there is nothing to keep it for."""
+    with _STORE_LOCK:
+        now = _stamp(_upload_file(uploads_dir, name))
+        if now is not None and (stamp is None or now == stamp):
+            _CLOCKS[(str(uploads_dir), name)] = (now, int(hz))
 
 
 def _upload_names(uploads_dir: Path) -> list[str]:
@@ -219,6 +304,7 @@ def store_upload(uploads_dir: Path, name: str, data: bytes, keep: int = MAX_UPLO
         others.sort(key=lambda n: (_upload_file(uploads_dir, n).stat().st_mtime, n))
         evicted = others[: max(0, len(others) - (keep - 1))]
         for n in evicted:
+            _CLOCKS.pop((str(uploads_dir), n), None)
             _upload_file(uploads_dir, n).unlink(missing_ok=True)
         return evicted
 
@@ -312,6 +398,43 @@ __CLOCK____DRIVE__print('enabled')
 """
 
 
+# After the load, when a clock was asked for: the SDK's own call, then what the board says runs (`tt.is_auto_clocking`
+# and `tt.auto_clocking_freq`: the PWM's own frequency, read from the PWM object) as a `clock=` line, with the
+# call's exception if it raised. The design is loaded by then (`tt.shuttle.enabled` names it), so none of this
+# raises: the daemon decides what a clock that was not set means. Below 3 Hz the clock is a PIO clock that gives
+# no measurement, so only the call is made (`actual` null).
+CLOCK_CODE = (
+    "import json\n"
+    "_fo_clock_err = None\n"
+    "try:\n"
+    "    tt.clock_project_PWM(__HZ__)\n"
+    "except Exception as _fo_e:\n"
+    "    _fo_clock_err = type(_fo_e).__name__ + ': ' + str(_fo_e)\n"
+)
+CLOCK_READ_CODE = (
+    "_fo_clock_now = None\n"
+    "try:\n"
+    "    _fo_clock_now = int(tt.auto_clocking_freq) if tt.is_auto_clocking else 0\n"
+    "except Exception as _fo_e:\n"
+    "    _fo_clock_err = _fo_clock_err or 'read-back: ' + type(_fo_e).__name__ + ': ' + str(_fo_e)\n"
+)
+CLOCK_SAY_CODE = "print('clock=' + json.dumps({'error': _fo_clock_err, 'actual': _fo_clock_now}))\n"
+
+
+def clock_code(clock_hz: int | None) -> str:
+    """The board-side steps for the clock of a load, or nothing when none was asked for."""
+    if clock_hz is None:
+        return ""
+    code = CLOCK_CODE.replace("__HZ__", str(int(clock_hz)))
+    if clock_hz >= PIO_CLOCK_BELOW_HZ:
+        return code + CLOCK_READ_CODE + CLOCK_SAY_CODE
+    return code + "_fo_clock_now = None\n" + CLOCK_SAY_CODE
+
+
+def clock_matches(asked: int, actual: int) -> bool:
+    return abs(actual - asked) <= max(CLOCK_TOLERANCE_ABS_HZ, asked * CLOCK_TOLERANCE_REL)
+
+
 def ui_in_guard(indent: int, held: str) -> str:
     """The SDK's contention guard for one ui_in pin, each line indented by `indent` spaces: the pin is made an
     input with the pull-down, and a pin that still reads high is added to the list `held` and skipped. The caller
@@ -394,7 +517,7 @@ def _load_steps(
         steps.append(
             f"_fo_d = binascii.a2b_base64({b64!r})\n_fo_buf[_fo_n:_fo_n + len(_fo_d)] = _fo_d\n_fo_n += len(_fo_d)\n"
         )
-    clock = f"tt.clock_project_PWM({int(clock_hz)})\n" if clock_hz is not None else ""
+    clock = clock_code(clock_hz)
     steps.append(
         LOAD_CODE.replace("__SIZE__", str(len(data)))
         .replace("__SHA256__", repr(hashlib.sha256(data).hexdigest()))
@@ -412,22 +535,32 @@ def _listing(demos_dir: Path, uploads_dir: Path, library_dir: Path | None) -> tu
     demos = load_demo_index(demos_dir)
     # the library is read once, for its names, sizes and total; its .bin files are never hashed here
     sizes = {e["id"]: e["bin_bytes"] for e in library.entries(library_dir)} if library_dir is not None else {}
-    names = _demos_here(demos_dir) | set(sizes) | set(_upload_names(uploads_dir))
-    return [_meta(n, demos, sizes) for n in sorted(names)], sum(sizes.values())
+    uploads = _upload_names(uploads_dir)
+    names = _demos_here(demos_dir) | set(sizes) | set(uploads)
+    clocks = {n: read_clock(uploads_dir, n) for n in uploads if n not in demos and n not in sizes}
+    return [_meta(n, demos, sizes, clocks) for n in sorted(names)], sum(sizes.values())
 
 
-def _read_design(demos_dir: Path, uploads_dir: Path, name: str, library_dir: Path | None = None) -> tuple[bytes, bool]:
-    """The bytes of design `name`, and whether they are a library entry's. Reading a library entry counts as
-    using it: its LRU time is refreshed."""
+def _read_design(
+    demos_dir: Path, uploads_dir: Path, name: str, library_dir: Path | None = None
+) -> tuple[bytes, bool, tuple[int, int, int] | None, int | None]:  # fmt: skip
+    """The bytes of design `name`, whether they are a library entry's, and for an upload only: which file it
+    was (`_stamp`) and the clock it was last loaded with. Reading a library entry counts as using it: its LRU
+    time is refreshed. An upload and its clock are read under the store's lock, so that they are one upload's."""
     path = design_file(demos_dir, uploads_dir, name, library_dir=library_dir)
+    stamp = clock = None
     try:
-        data = path.read_bytes()
+        if path == _upload_file(uploads_dir, name):
+            with _STORE_LOCK:
+                data, stamp, clock = path.read_bytes(), _stamp(path), read_clock(uploads_dir, name)
+        else:
+            data = path.read_bytes()
     except FileNotFoundError as exc:  # removed to make room, between finding it and reading it
         raise DesignNotFound(name) from exc
     is_library = library_dir is not None and path == library.bin_path(library_dir, name)
     if is_library:
         library.touch(library_dir, name)
-    return data, is_library
+    return data, is_library, stamp, clock
 
 
 async def ensure_sdk(runner: ReplRunner) -> None:
@@ -475,8 +608,13 @@ async def enable_design(
     outside its mask. They are only for a library entry (Ruling BA): for a demo or an upload, any value, or
     `ui_in_given` (the request carried either key, even as null or 0), is a ValidationError before the board
     is touched."""
+    if clock_hz is not None and not 0 <= clock_hz <= CLOCK_HZ_MAX:  # the board cannot make it: do not ask
+        raise ValidationError(f"clock_hz must be at most {CLOCK_HZ_MAX} Hz")
     # design_file refuses a name the Pi could never have before anything goes near the board.
-    data, is_library = await asyncio.to_thread(_read_design, demos_dir, uploads_dir, name, library_dir)
+    data, is_library, stamp, stored = await asyncio.to_thread(_read_design, demos_dir, uploads_dir, name, library_dir)
+    given = clock_hz
+    if clock_hz is None:
+        clock_hz = stored  # an upload without a clock of this request runs at the one it was last loaded with
     if not is_library and (ui_in_given or ui_in is not None or ui_in_mask):
         raise ValidationError(UI_IN_LIBRARY_ONLY)
     started = time.monotonic() - waited
@@ -491,8 +629,11 @@ async def enable_design(
                                      library=is_library, overall=left)  # fmt: skip
     except TimeoutError as exc:
         raise ReplError("the load did not finish in time") from exc
-    return {"enabled": name, "clock_hz": clock_hz, "ui_in": ui_in, "ui_in_mask": ui_in_mask,
-            "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
+    if stamp is not None and given is not None:
+        # only a load that succeeded, with the clock it was given, is kept, and only for the file that was loaded
+        await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
+    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
+            "ui_in_mask": ui_in_mask, "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
             "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
 
 
@@ -511,6 +652,35 @@ def _line(lines: list[str], prefix: str, out: str) -> dict | None:
     if not isinstance(reply, dict):
         raise ReplError(f"the board's {prefix} line is not an object", out)
     return reply
+
+
+def _check_clock(name: str, asked: int, reply: dict | None, out: str) -> int | None:
+    """Raise ClockNotSet when the board's `clock=` line says the SDK did not set `asked`, ReplError when it does
+    not say. The design is loaded in both cases: the message says so. Returns the clock the SDK reports (None
+    below 3 Hz, where it gives none)."""
+    if reply is None:
+        raise ReplError("the board did not say which clock runs", out)
+    error, actual = reply.get("error"), reply.get("actual")
+    if not (error is None or isinstance(error, str)) or not (
+        actual is None or (isinstance(actual, int) and not isinstance(actual, bool) and actual >= 0)
+    ):  # fmt: skip
+        raise ReplError("the board's clock line is not what the daemon asked for", out)
+    if actual is None and error is None and asked >= PIO_CLOCK_BELOW_HZ:
+        raise ReplError("the board did not say which clock runs", out)
+    # What the SDK reports is what is read from its own PWM object: after a failed clock call that can be the
+    # object of an earlier clock, so it is not claimed to be what the pin does.
+    reports = "the SDK reports no clock" if actual == 0 else (
+        f"the SDK reports {actual} Hz" if actual is not None else "what the SDK reports could not be read"
+    )  # fmt: skip
+    if error is not None:
+        raise ClockNotSet(
+            "the clock was not set", f"asked for {asked} Hz and the SDK failed ({error}); {reports}. {name} is loaded"
+        )
+    if actual is not None and not clock_matches(asked, actual):
+        raise ClockNotSet(
+            "the clock was not set", f"asked for {asked} Hz, the SDK did not set it: {reports}. {name} is loaded"
+        )
+    return actual
 
 
 async def load_design(
@@ -538,12 +708,15 @@ async def load_design(
     released = _line(lines, "released=", outs[-1])
     if released is None:
         raise ReplError("the board did not say which ui_in pins it released", outs[-1])
+    actual = None
+    if clock_hz is not None:
+        actual = _check_clock(name, clock_hz, _line(lines, "clock=", outs[-1]), outs[-1])
     driven = _line(lines, "ui_in=", outs[-1])
     if driven is None:
         if ui_in is not None and ui_in_mask:  # a drive block was sent: it must have answered
             raise ReplError("the board did not say which ui_in pins it drives", outs[-1])
         driven = {"driven": [], "held": []}
-    return {"released": _bits(released.get("released"), "released", outs[-1]),
+    return {"clock_actual": actual, "released": _bits(released.get("released"), "released", outs[-1]),
             "ui_in_driven": _bits(driven.get("driven"), "drives", outs[-1]),
             "ui_in_held": _bits(driven.get("held"), "left as inputs", outs[-1]),
             "ui_in_inputs": _bits(released.get("inputs"), "made inputs", outs[-1])}  # fmt: skip
