@@ -134,10 +134,12 @@ def create_app(
 async def close_websockets(app: web.Application) -> None:
     """Say goodbye on restart instead of dropping every socket on the floor."""
     for ws in list(app["websockets"]):
-        with contextlib.suppress(Exception):
+        try:
             await asyncio.wait_for(
                 ws.close(code=CLOSE_GOING_AWAY, message=b"server shutdown"), CLOSE_REPLY_TIMEOUT
             )
+        except Exception as exc:  # a client that has gone must not hold up the others' goodbye, nor the shutdown
+            log.debug("serial: no goodbye to a client at shutdown: %r", exc)
 
 
 def _json_error(status: int, error: str, detail: str = "") -> web.Response:
@@ -515,7 +517,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--baudrate", type=int, default=115200)
-    p.add_argument("--log-level", default="INFO", choices=list(LOG_LEVELS))
+    p.add_argument("--log-level", default="INFO", type=str.upper, choices=list(LOG_LEVELS))
     p.add_argument("--demos-dir", default=str(DEMOS_DIR_DEFAULT), help="directory of demo bitstreams + index.json")
     p.add_argument("--uploads-dir", default=str(UPLOADS_DIR_DEFAULT), help="directory, on this Pi, that keeps uploads")
     p.add_argument(
@@ -559,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             args.library_max_bytes = library.max_bytes_default()
         except ValueError as exc:
             build_parser().error(f"${library.MAX_BYTES_ENV}: {exc}")
-    logging.basicConfig(level=args.log_level.upper(), format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    logging.basicConfig(level=args.log_level, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     who = identity.identify(args.device, args.report)
     log.info("fpgas-tt %s: device=%s kind=%s (%s)", __version__, args.device, who.kind, who.reason)

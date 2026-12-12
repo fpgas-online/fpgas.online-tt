@@ -15,6 +15,7 @@ from fpgas_tt.identity import Identity
 from fpgas_tt.server import (
     MULTIPART_NAME_MAX_BYTES,
     build_parser,
+    close_websockets,
     create_app,
     main,
 )
@@ -200,9 +201,50 @@ async def test_websockets_closed_on_server_shutdown(client, bridge):
     await wait_for(lambda: bridge.clients == 0)
 
 
+async def test_a_client_that_cannot_be_told_at_shutdown_does_not_keep_the_others_from_it(caplog):
+    class Gone:
+        async def close(self, **_):
+            raise ConnectionResetError("gone")
+
+    class There:
+        told = None
+
+        async def close(self, code, message):
+            self.told = (code, message)
+
+    there = There()
+    with caplog.at_level("DEBUG", logger="fpgas_tt.server"):
+        await close_websockets({"websockets": [Gone(), there]})
+    assert there.told == (1001, b"server shutdown")
+    assert "no goodbye to a client at shutdown: ConnectionResetError('gone')" in caplog.text
+
+
+async def test_a_client_that_does_not_read_is_closed_with_1008_and_the_reason(client, bridge):
+    async with client.ws_connect("/serial") as ws:
+        await ws.receive_json(timeout=2)
+        (reader,) = bridge._clients
+        reader.dropped = True  # what the bridge does with a client whose buffer is full (test_bridge.py)
+        reader._end()
+        msg = await ws.receive(timeout=2)
+        assert (msg.type, msg.data, msg.extra) == (aiohttp.WSMsgType.CLOSE, 1008, "client too slow")
+    await wait_for(lambda: bridge.clients == 0)
+
+
+async def test_a_fault_of_ours_while_sending_to_a_client_closes_it_and_is_logged(client, bridge, caplog):
+    async with client.ws_connect("/serial") as ws:
+        await ws.receive_json(timeout=2)
+        (reader,) = bridge._clients
+        reader._queue.put_nowait("text, which send_bytes refuses")
+        msg = await ws.receive(timeout=2)
+        assert (msg.type, msg.data, msg.extra) == (aiohttp.WSMsgType.CLOSE, 1011, "internal error")
+    assert "pump failed" in caplog.text
+    await wait_for(lambda: bridge.clients == 0)
+
+
 def test_log_level_is_restricted():
     parser = build_parser()
     assert parser.parse_args(["--log-level", "DEBUG"]).log_level == "DEBUG"
+    assert parser.parse_args(["--log-level", "debug"]).log_level == "DEBUG"
     with pytest.raises(SystemExit):
         parser.parse_args(["--log-level", "chatty"])
 
