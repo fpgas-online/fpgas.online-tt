@@ -43,8 +43,14 @@ def test_vid_pid_for_tty_follows_symlink(tmp_path, monkeypatch):
     assert vid_pid_for_tty(str(link)) == "2e8a:0005"
 
 
-def test_vid_pid_for_tty_none_for_pty(fake_board):
-    assert vid_pid_for_tty(str(fake_board.path)) is None
+def test_vid_pid_for_tty_none_for_a_tty_that_is_not_on_usb(tmp_path, monkeypatch):
+    """A serial port on the board itself has a sysfs device, but no USB ids above it."""
+    root = tmp_path / "class" / "tty"
+    (root / "ttyS0").mkdir(parents=True)
+    (tmp_path / "devices" / "platform" / "serial8250" / "port").mkdir(parents=True)
+    os.symlink(tmp_path / "devices" / "platform" / "serial8250" / "port", root / "ttyS0" / "device")
+    monkeypatch.setattr(usbinfo, "SYSFS_TTY_ROOT", str(root))
+    assert vid_pid_for_tty("/dev/ttyS0") is None
 
 
 def test_vid_pid_for_tty_none_when_unknown(tmp_path, monkeypatch):

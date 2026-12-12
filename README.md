@@ -313,8 +313,11 @@ Try these in order, and go on only if the board still does not load a design.
    turns the Pi off and on with the board, and everything on the Pi is lost.
    The boot check then tests the board again, and its result is on the page.
 3. **Load without the SDK.** A board whose `main.py` or SDK files are missing
-   still answers at its prompt, and openFPGALoader needs no more than that. It
-   needs the serial port for itself, so the daemon stops meanwhile:
+   still answers at its prompt, and openFPGALoader needs no more than that. A
+   board that does not answer even there cannot be loaded this way. The design
+   always gets a 50 MHz clock: one that needs another clock cannot be run like
+   this. openFPGALoader needs the serial port for itself, so the daemon stops
+   meanwhile:
 
    ```bash
    sudo systemctl stop fpgas-tt
