@@ -856,7 +856,7 @@ def _listed_clock(uploads, name="my_upload"):
 async def test_an_upload_has_no_clock_until_one_was_given_and_loaded(runner, fake_repl, uploads):
     designs.store_upload(uploads, "my_upload", UP_BYTES)
     assert _listed_clock(uploads) is None
-    assert (await _load(runner, uploads))["clock_hz"] is None  # none ever given: the SDK's own 100 Hz, said as null
+    assert (await _load(runner, uploads))["clock_hz"] is None  # none given: null
     assert fake_repl.tt.clock_log == [] and _listed_clock(uploads) is None
     assert (await _load(runner, uploads, 10_000_000))["clock_hz"] == 10_000_000
     assert _listed_clock(uploads) == 10_000_000
@@ -1029,11 +1029,6 @@ async def test_a_clock_above_the_limit_is_refused_before_the_board_is_touched(ru
     assert (await _load(runner, uploads, 125_000_000, name="tt_um_demo_a"))["clock_hz"] == 125_000_000
 
 
-def test_no_bundled_demo_is_above_the_clock_limit():
-    for name, d in designs.load_demo_index(DEMOS).items():
-        assert d.get("clock_hz") is None or d["clock_hz"] <= designs.CLOCK_HZ_MAX, name
-
-
 # -- a clock the SDK did not set is an error --
 async def test_a_clock_the_sdk_did_not_set_is_an_error_that_says_what_runs(runner, fake_repl, uploads):
     designs.store_upload(uploads, "my_upload", UP_BYTES)
@@ -1043,7 +1038,8 @@ async def test_a_clock_the_sdk_did_not_set_is_an_error_that_says_what_runs(runne
         await _load(runner, uploads, 20_000_000)
     assert isinstance(ei.value, ReplError)  # so the server answers 502 with the detail
     detail = ei.value.detail
-    assert "20000000 Hz" in detail and "1000000 Hz" in detail and "my_upload is loaded" in detail
+    assert "asked for 20000000 Hz" in detail and "the SDK reports 1000000 Hz" in detail
+    assert "my_upload is loaded" in detail
     assert _listed_clock(uploads) == 1_000_000  # the clock that was not set is not kept
 
 

@@ -889,7 +889,8 @@ async def test_a_clock_the_sdk_did_not_set_is_a_502_that_says_what_runs(fpga_cli
     fake_repl.tt.clock_ignored = True
     resp = await fpga_client.post("/designs/my_design/enable", json={"clock_hz": 20_000_000})
     body = await resp.json()
-    assert resp.status == 502 and body["error"] == "REPL task failed"
+    assert resp.status == 502 and body["error"] == "clock not set"  # not "REPL task failed": the design runs
     assert "asked for 20000000 Hz" in body["detail"] and "my_design is loaded" in body["detail"]
+    assert "the SDK reports no clock" in body["detail"]
     assert await _listed_clock(fpga_client) is None
     assert (await (await fpga_client.get("/designs")).json())["enabled"] == "my_design"

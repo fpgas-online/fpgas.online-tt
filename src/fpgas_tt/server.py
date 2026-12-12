@@ -11,7 +11,10 @@ Endpoints:
                                  clock_hz is the clock it was last loaded with (null: none was given)
   POST /designs/{name}/enable   (fpga only) load a design into the FPGA, optional clock_hz (1 to 125 MHz, the
                                  most the SDK's PWM clock makes); an upload without one is loaded with the
-                                 clock it was last loaded with, and 502 says when the SDK did not set the clock
+                                 clock it was last loaded with. The answer's clock_hz is the clock asked for or
+                                 stored, clock_hz_actual the one the SDK reports (null below 3 Hz), clock_kept
+                                 (uploads, when a clock was given) whether it was stored; 502 "clock not set"
+                                 says when the SDK did not set the clock
   POST /bitstream               (fpga only) upload a bitstream (multipart: name, file)
   GET  /library                 (fpga only) the VGA library entries kept on this Pi; never asks the board
   POST /library/{id}            (fpga only) keep a VGA library entry the site pushes (multipart: meta, file)
@@ -28,8 +31,8 @@ the boot check's report on this Pi, read at each request. The design, bitstream 
 present, 409 another task is running (or a name taken by a demo, the idle display or a library entry),
 404 no such design (including a name POSTed to /designs/{name}/enable that
 could never be valid -- rejected before the REPL is touched), 502 REPL task
-failed (with detail -- ANSI/non-printable bytes stripped, \n kept; also when the design is loaded but the SDK
-did not set the clock asked for: the detail says what was asked and what runs), 400
+failed (with detail -- ANSI/non-printable bytes stripped, \n kept), 502 clock not set (the design is loaded
+but the SDK did not set the clock asked for: the detail says what was asked and what the SDK reports), 400
 validation errors, 500 internal error (an unexpected exception, logged with
 a traceback; always JSON, never aiohttp's default text/plain).
 """
@@ -173,6 +176,9 @@ async def _run(request: web.Request, coro) -> web.Response:
         return _json_error(503, "board not present")
     except ReplBusy:
         return _json_error(409, "another task is running")
+    except designs.ClockNotSet as exc:  # before ReplError, which it is: the design is loaded, only its clock is wrong
+        log.warning("task failed: %s: %s", exc, exc.detail[-200:])
+        return _json_error(502, "clock not set", _sanitize_detail(exc.detail))
     except DesignNotFound:
         return _json_error(404, "no such design")
     except ValidationError as exc:  # refused before the board is touched

@@ -104,7 +104,7 @@ PIO_CLOCK_BELOW_HZ = 3
 # with whatever clock it had (or none): it neither raises nor says so, so the daemon refuses such a clock
 # before it touches the board. Nothing in this repository checks a demo's or a library entry's own clock (the
 # demo index's `clock_hz` is only listed, the library's metadata is the site's); the clock of a load is checked
-# here, whoever asked for it, and no bundled demo is above the limit (tests/test_designs.py).
+# here, whoever asked for it. The demos' own clocks come from their packages, not from this repository.
 CLOCK_HZ_MIN, CLOCK_HZ_MAX = 1, 125_000_000
 # An upload's clock is kept beside it, in the uploads directory, as `<name>.clock`: a name never has a dot, so
 # this is never an upload's name (an upload is `<name>.bin`), and it is never read as a design.
