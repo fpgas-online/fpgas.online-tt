@@ -83,9 +83,10 @@ class FakeBitStream:
 class FakeShuttle:
     """tt.shuttle: BitStreamIndex-like over the fake /bitstreams dir."""
 
-    def __init__(self, fos: _FakeOs, loader=None) -> None:
+    def __init__(self, fos: _FakeOs, loader=None, tt=None) -> None:
         self._fos = fos
         self._loader = loader
+        self._tt = tt
         self._design_index = None
         self.enabled = None
         self.enable_log: list[str] = []
@@ -95,6 +96,10 @@ class FakeShuttle:
         self.enable_log.append(design.name)
         if self._loader is not None:
             self._loader.spi_transferPIO(design.file)
+        if self._tt is not None:
+            # The SDK's apply_user_config, in the usual modes: the design's clock (BitStream's default is 100)
+            # is applied after the transfer, so a load without a clock_hz always leaves 100 Hz.
+            self._tt.apply_clock(design.clock_hz)
         return True
 
     @property
@@ -182,6 +187,8 @@ class FakePort:
         self.value = value
 
 
+# The most the SDK's PWM clock makes: it needs twice the frequency as the RP system clock, which stops at 250 MHz.
+PWM_MAX_HZ = 125_000_000
 PIN_IN, PIN_OUT, PULL_DOWN = 0, 1, 2  # machine.Pin's constants, as far as the daemon uses them
 
 
@@ -262,8 +269,16 @@ class FakeUiPort:
 
 class FakeTT:
     def __init__(self, fos: _FakeOs, loader=None) -> None:
-        self.shuttle = FakeShuttle(fos, loader)
-        self.clock_log: list[int] = []
+        self.shuttle = FakeShuttle(fos, loader, self)
+        self.clock_log: list[int] = []  # every clock_project_PWM call the daemon's code made
+        # How the SDK's clock_project_PWM can go wrong (SDK 3.1.0, demoboard.py). `clock_ignored`: the call logs
+        # an error and goes on, leaving the old clock (above 125 MHz it does this by itself, see PWM_MAX_HZ).
+        # `clock_raises`: the daemon's own call raises (the SDK's `_clock_pwm` is None after a failure,
+        # and `.freq()` is then an AttributeError).
+        # `clock_rounding`: the clock the divider really makes of the one asked for.
+        self.clock_ignored = False
+        self.clock_raises: Exception | None = None
+        self.clock_rounding = lambda hz: hz
         # What a chip board's SDK has besides (DemoBoard in SDK 2.0.4): its mode, its ports, its project clock.
         self.mode_str = "ASIC_RP_CONTROL"
         self.ui_out = 0  # the RP2040's output register for the ui_in pins
@@ -305,9 +320,18 @@ class FakeTT:
         """SIO GPIO_OE, as far as the ui_in GPIOs go."""
         return sum(1 << self.ui_pin(k).gpio_num for k in range(8) if self.ui_pin(k).hw_mode == PIN_OUT)
 
+    def apply_clock(self, hz: int) -> None:
+        """What the SDK does for a clock: a PIO clock below 3 Hz, else the PWM, which leaves the old clock when it
+        cannot make this one."""
+        if self.clock_ignored or hz > PWM_MAX_HZ:
+            return
+        self.clock_hz = hz if 0 < hz < 3 else self.clock_rounding(hz)
+
     def clock_project_PWM(self, hz: int):
         self.clock_log.append(hz)
-        self.clock_hz = hz
+        if self.clock_raises is not None:
+            raise self.clock_raises
+        self.apply_clock(hz)
 
     def clock_project_stop(self):
         self.clock_hz = 0
