@@ -14,7 +14,7 @@ when it gave none. A design whose name has a section of its own in the board's c
 clock_frequency instead (``tt_um_factory_test`` has 10 Hz there), or, when the section has none, no clock at all
 (the SDK stops it): so what runs after a load without a clock_hz is 100 Hz or what the section says. A demo or
 library design gets the clock of the request and nothing else. An upload keeps the clock it was last loaded with
-successfully, in the daemon's memory, beside nothing: no file, on the Pi or the board. Uploads are lost at a
+successfully, in the daemon's memory: no file, on the Pi or the board. Uploads are lost at a
 reboot of the Pi anyway, and a restart of the daemon without a reboot forgets the clocks and keeps the uploads.
 ``GET /designs`` gives it as ``clock_hz`` (null: none was given), an enable without one uses it, an enable with
 one uses that and keeps it once the load has succeeded, and only if the upload is still the file that was loaded.
@@ -232,15 +232,13 @@ def read_clock(uploads_dir: Path, name: str) -> int | None:
     return kept[1]
 
 
-def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> bool:
+def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> None:
     """Keep `hz` as the clock of upload `name`. With `stamp` (from `_read_design`) only if the upload is still the
-    file that was loaded; without an upload there is nothing to keep it for. Returns whether it was kept."""
+    file that was loaded; without an upload there is nothing to keep it for."""
     with _STORE_LOCK:
         now = _stamp(_upload_file(uploads_dir, name))
-        if now is None or (stamp is not None and now != stamp):
-            return False
-        _CLOCKS[(str(uploads_dir), name)] = (now, int(hz))
-        return True
+        if now is not None and (stamp is None or now == stamp):
+            _CLOCKS[(str(uploads_dir), name)] = (now, int(hz))
 
 
 def _upload_names(uploads_dir: Path) -> list[str]:

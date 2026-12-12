@@ -894,14 +894,13 @@ async def test_a_failed_load_stores_no_clock_and_keeps_the_old_one(runner, fake_
     with pytest.raises(ReplError):
         await _load(runner, uploads, 5_000_000, name="other")
     assert _listed_clock(uploads, "other") is None
-    assert not (uploads / "other.clock").exists()
 
 
 async def test_a_new_upload_under_the_same_name_forgets_the_clock(runner, fake_repl, uploads):
     designs.store_upload(uploads, "my_upload", UP_BYTES)
     await _load(runner, uploads, 10_000_000)
     designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")
-    assert _listed_clock(uploads) is None and not (uploads / "my_upload.clock").exists()
+    assert _listed_clock(uploads) is None
     fake_repl.tt.clock_log.clear()
     assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
 
@@ -933,16 +932,16 @@ async def test_a_clock_is_not_stored_for_a_design_replaced_while_it_loaded(runne
 async def test_demos_and_library_designs_get_the_clock_they_were_given_and_never_a_stored_one(
     runner, fake_repl, uploads, lib
 ):
-    uploads.mkdir()
-    (uploads / "tt_um_demo_a.clock").write_text('{"clock_hz": 7}')  # a name an upload could have had earlier
     id, sha, data = ENTRIES[1]
     library.store(lib, id, sha, data, 1 << 20)
-    (uploads / f"{id}.clock").write_text('{"clock_hz": 7}')
+    for name in ("tt_um_demo_a", id):  # uploads that have these names (put there by hand) have a clock
+        designs.store_upload(uploads, name, PRE)
+        designs.write_clock(uploads, name, 7)
     for name in ("tt_um_demo_a", id):
         assert (await _load(runner, uploads, name=name, library_dir=lib))["clock_hz"] is None
         assert (await _load(runner, uploads, 3000, name=name, library_dir=lib))["clock_hz"] == 3000
     assert fake_repl.tt.clock_log == [3000, 3000]
-    assert (uploads / "tt_um_demo_a.clock").read_text() == '{"clock_hz": 7}'  # not written, not read
+    assert designs.read_clock(uploads, "tt_um_demo_a") == 7  # kept for the upload, which is not what was loaded
     listing, _ = designs._listing(DEMOS, uploads, lib)
     assert {d["name"]: d["clock_hz"] for d in listing}["tt_um_demo_a"] == 1000  # from index.json
 
@@ -1141,7 +1140,7 @@ def test_an_upload_removed_to_make_room_takes_its_clock_with_it(uploads):
     for i, name in enumerate(("up_old", "up_mid", "up_new")):
         designs.store_upload(uploads, name, PRE + bytes([i]), keep=4)
         os.utime(uploads / f"{name}.bin", (1000 + i, 1000 + i))
-        assert designs.write_clock(uploads, name, 1000 * (i + 1))
+        designs.write_clock(uploads, name, 1000 * (i + 1))
     assert designs.store_upload(uploads, "up_newest", PRE, keep=2) == ["up_old", "up_mid"]
     assert [designs.read_clock(uploads, n) for n in ("up_old", "up_mid", "up_new")] == [None, None, 3000]
     designs.store_upload(uploads, "up_old", PRE)  # the name is used again: a new design, not the old one's clock
