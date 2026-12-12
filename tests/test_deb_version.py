@@ -233,3 +233,13 @@ def test_shallow_clone_fails_loudly_instead_of_wrong_version(tmp_path):
     )
     assert "0.0.post1" not in result.stdout
     assert "shallow" in result.stderr.lower()
+
+
+def test_without_a_history_the_build_fails_with_gits_message(tmp_path):
+    """It printed 0.0 and succeeded: apt never installs that over a published version (issue 35)."""
+    repo = tmp_path / "empty"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    result = _run_in_repo(repo, check=False)
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "cannot count the commits" in result.stderr and "HEAD" in result.stderr

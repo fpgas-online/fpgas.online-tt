@@ -86,8 +86,9 @@ def version() -> str:
     # No matching tag yet: fall back to a monotonic count-based version.
     try:
         return "0.0.post" + _git("rev-list", "--count", "HEAD")
-    except Exception:
-        return "0.0"
+    except subprocess.CalledProcessError as e:
+        # Not "0.0": apt would never install that over a published version, and the build would look green.
+        _fail(f"git cannot count the commits of {REPO}: {e.stderr.strip()}")
 
 
 def main() -> None:
