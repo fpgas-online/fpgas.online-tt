@@ -9,20 +9,26 @@ afterwards is what the SDK's ``tt.shuttle.<design>.enable()`` leaves (``tt.shutt
 design), and no file is involved. The files an older daemon copied to the board's /bitstreams are left
 alone: not read, not removed.
 
-Clocks. A load ends in the SDK applying the design's clock, 100 Hz when the load gave none (BitStream's default),
-so a load without a clock_hz always leaves 100 Hz. A demo or library design gets the clock of the request and
-nothing else. An upload keeps the clock it was last loaded with successfully, in the uploads directory on the Pi
-(``<name>.clock``, beside ``<name>.bin``; never on the board): ``GET /designs`` gives it as ``clock_hz``, an
-enable without one uses it, an enable with one uses that and stores it once the load has succeeded (and only
-if the upload is still the file that was loaded). A new upload under the name, or an upload removed to make
-room, loses it; a clock file that is damaged or hostile is no clock, and is logged. A clock is at most
-CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make). After the SDK's clock call the board says what clock
-runs (``tt.auto_clocking_freq``) and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a
-mismatch, or a clock call that raised, is ClockNotSet (502). The design is loaded then and `tt.shuttle.enabled`
+Clocks. A load ends in the SDK applying the design's clock: the one the load gave, or BitStream's default of 100 Hz
+when it gave none. A design whose name has a section of its own in the board's config.ini gets that section's
+clock_frequency instead (``tt_um_factory_test`` has 10 Hz there), so what runs after a load without a clock_hz is
+100 Hz or that. A demo or library design gets the clock of the request and nothing else. An upload keeps the clock
+it was last loaded with successfully, in the uploads directory on the Pi (``<name>.clock``, beside ``<name>.bin``
+and naming that upload file; never on the board): ``GET /designs`` gives it as ``clock_hz`` (null: none was given),
+an enable without one uses it, an enable with one uses that and stores it once the load has succeeded, and only
+if the upload is still the file that was loaded. The answer says ``clock_kept`` then, false when it could not be
+written (the design runs all the same). A new upload under the name, or an upload removed to make room, loses it,
+and a clock file that could not be removed is never read for the new upload. A file that is damaged or hostile is
+no clock, and is logged. A clock is at most CLOCK_HZ_MAX (125 MHz, what the SDK's PWM clock can make). After the
+SDK's clock call the board says what clock the SDK reports (``tt.auto_clocking_freq``): that is the answer's
+``clock_hz_actual``, and the daemon compares it with the one asked for (CLOCK_TOLERANCE_REL): a mismatch, or a
+clock call that raised, is ClockNotSet (502 "clock not set"). The design is loaded then and `tt.shuttle.enabled`
 names it, the ui_in pins are driven as for any load, and nothing is stored, so the next load needs no power
-cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there.
+cycle. Below 3 Hz the SDK's PIO clock gives no read-back, so nothing is compared there and
+``clock_hz_actual`` is null.
 
-Board-side facts (TT SDK 3.1.0, FPGA breakout): ``tt.shuttle.enable(design)`` resets the pins, records
+Board-side facts (TT SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same; FPGA breakout):
+``tt.shuttle.enable(design)`` resets the pins, records
 ``tt.shuttle.enabled`` and calls ``ttboard.fpga.fabricfoxv2.spi_transferPIO(design.file)``, which opens that
 path with the module's ``open`` and reads 128 bytes at a time; ``tt.clock_project_PWM(hz)`` sets the clock. The
 SDK's ``tt`` object exists only after the board's own main.py has run: a raw-REPL soft reset (mpremote, the
@@ -245,6 +251,13 @@ def read_clock(uploads_dir: Path, name: str) -> int | None:
     except (OSError, ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
         log.warning("uploads: %s is damaged (%s); no clock", path, exc)
         return None
+    # The clock names the file it was kept for. One that could not be removed when its upload was replaced (or
+    # was put back) is not given to the new upload: the clock of a new design is forgotten, whatever happened
+    # to the file.
+    now = _stamp(_upload_file(uploads_dir, name))
+    if now is None or doc.get("upload") != list(now):
+        log.warning("uploads: %s is the clock of an earlier upload; no clock", path)
+        return None
     return hz
 
 
@@ -258,15 +271,24 @@ def _stamp(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _forget_clock(uploads_dir: Path, name: str) -> None:
-    _clock_file(uploads_dir, name).unlink(missing_ok=True)  # a link is removed, never followed
+def _forget_clock(uploads_dir: Path, name: str) -> bool:
+    """Remove the clock of `name`; whether it is gone. A link is removed, never followed. What cannot be removed (a
+    directory, a file that may not be removed) is logged and left: it must not fail an upload that is stored, and
+    `read_clock` does not give it to a new upload."""
+    path = _clock_file(uploads_dir, name)
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("uploads: %s cannot be removed (%s); it is never read for another upload", path, exc)
+        return False
+    return True
 
 
-def _write_clock_locked(uploads_dir: Path, name: str, hz: int) -> None:
+def _write_clock_locked(uploads_dir: Path, name: str, hz: int, stamp: tuple[int, int, int]) -> None:
     fd, tmp = tempfile.mkstemp(dir=uploads_dir, prefix=f".{name}{CLOCK_SUFFIX}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"clock_hz": int(hz)}, f)
+            json.dump({"clock_hz": int(hz), "upload": list(stamp)}, f)
         os.replace(tmp, _clock_file(uploads_dir, name))
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -274,15 +296,15 @@ def _write_clock_locked(uploads_dir: Path, name: str, hz: int) -> None:
 
 
 def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> bool:
-    """Keep `hz` as the clock of upload `name`, whole or not at all. With `stamp` (from `_read_design`) only if the
-    upload is still the file that was loaded; without an upload there is nothing to keep it for. Returns whether
-    it was kept."""
+    """Keep `hz` as the clock of upload `name`, whole or not at all, naming the upload file it is for. With `stamp`
+    (from `_read_design`) only if the upload is still the file that was loaded; without an upload there is
+    nothing to keep it for. Returns whether it was kept; raises OSError when it could not be written."""
     uploads_dir = Path(uploads_dir)
     with _STORE_LOCK:
         now = _stamp(_upload_file(uploads_dir, name))
         if now is None or (stamp is not None and now != stamp):
             return False
-        _write_clock_locked(uploads_dir, name, hz)
+        _write_clock_locked(uploads_dir, name, hz, now)
         return True
 
 
@@ -685,13 +707,18 @@ async def enable_design(
                                      library=is_library, overall=left)  # fmt: skip
     except TimeoutError as exc:
         raise ReplError("the load did not finish in time") from exc
+    answer = {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
+              "ui_in_mask": ui_in_mask, "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
+              "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
     if stamp is not None and given is not None:
-        # only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded
-        await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
-    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in,
-            "ui_in_mask": ui_in_mask,
-            "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
-            "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
+        # Only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded.
+        # The design runs whether or not the clock could be kept (a full disk): that is `clock_kept`, not an error.
+        try:
+            answer["clock_kept"] = await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
+        except OSError:
+            log.exception("uploads: the clock of %s could not be kept; the design is loaded", name)
+            answer["clock_kept"] = False
+    return answer
 
 
 def _bits(value, what: str, out: str) -> list[int]:

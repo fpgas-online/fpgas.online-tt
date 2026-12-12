@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import errno
 import os
 import random
 import re
@@ -1151,3 +1152,104 @@ async def test_clock_hz_actual_is_null_when_no_clock_was_asked_for_or_none_can_b
     assert (await _load(runner, uploads, name="tt_um_demo_a"))["clock_hz_actual"] is None
     assert (await _load(runner, uploads, 2, name="tt_um_demo_a"))["clock_hz_actual"] is None  # a PIO clock
     assert (await _load(runner, uploads, 1000, name="tt_um_demo_a"))["clock_hz_actual"] == 1000
+
+
+# -- a clock that could not be kept, or removed (review of issue 30) --
+async def test_clock_kept_says_whether_the_clock_was_kept_and_only_where_there_is_something_to_keep(
+    runner, fake_repl, uploads, lib
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    assert (await _load(runner, uploads, 1_000_000))["clock_kept"] is True
+    assert "clock_kept" not in await _load(runner, uploads)  # the stored clock was only used
+    assert "clock_kept" not in await _load(runner, uploads, 1_000_000, name="tt_um_demo_a")  # a demo keeps nothing
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    assert "clock_kept" not in await _load(runner, uploads, 1_000_000, name=id, library_dir=lib)
+    designs.store_upload(uploads, "other", UP_BYTES)
+    assert "clock_kept" not in await _load(runner, uploads, name="other")  # no clock given, none stored
+
+
+async def test_a_clock_that_cannot_be_stored_after_a_good_load_is_not_an_error(
+    runner, fake_repl, uploads, monkeypatch, caplog
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+
+    def full(*a, **k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(designs, "_write_clock_locked", full)
+    out = await _load(runner, uploads, 10_000_000)  # the design runs: this is an answer, not a 500
+    assert (out["enabled"], out["clock_hz"], out["clock_kept"]) == ("my_upload", 10_000_000, False)
+    assert "No space left" in caplog.text and "my_upload" in caplog.text
+    assert _listed_clock(uploads) is None
+    assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] == "my_upload"
+
+
+async def test_a_clock_for_an_upload_replaced_while_it_loaded_is_not_kept_and_says_so(
+    runner, fake_repl, uploads, monkeypatch
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    real = designs.load_design
+
+    async def replaced_meanwhile(*args, **kwargs):
+        out = await real(*args, **kwargs)
+        designs.store_upload(uploads, "my_upload", UP_BYTES + b"new")
+        return out
+
+    monkeypatch.setattr(designs, "load_design", replaced_meanwhile)
+    assert (await _load(runner, uploads, 10_000_000))["clock_kept"] is False
+
+
+def test_an_entry_called_clock_that_is_a_directory_does_not_fail_an_upload(uploads, caplog):
+    designs.store_upload(uploads, "my_upload", PRE)
+    (uploads / "my_upload.clock").mkdir()
+    (uploads / "my_upload.clock" / "x").write_text("in the way")
+    (uploads / "orphan.clock").mkdir()
+    (uploads / "orphan.clock" / "x").write_text("in the way")
+    assert designs.store_upload(uploads, "my_upload", PRE + b"2") == []  # stored, as the 201 says
+    assert designs.store_upload(uploads, "another", PRE) == []
+    assert designs.read_clock(uploads, "my_upload") is None
+    assert "my_upload.clock" in caplog.text and "orphan.clock" in caplog.text
+    assert (uploads / "my_upload.bin").read_bytes() == PRE + b"2"
+
+
+async def test_a_directory_in_the_place_of_the_clock_is_a_clock_not_kept_never_a_500(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    (uploads / "my_upload.clock").mkdir()
+    out = await _load(runner, uploads, 10_000_000)
+    assert out["clock_kept"] is False and fake_repl.tt.clock_hz == 10_000_000
+
+
+async def test_a_stale_clock_that_could_not_be_removed_is_never_given_to_the_new_upload(
+    runner, fake_repl, uploads, monkeypatch, caplog
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    stale = (uploads / "my_upload.clock").read_bytes()
+    real = Path.unlink
+
+    def cannot(self, *a, **k):  # the clock of the old upload cannot be removed (an immutable file, say)
+        if self.name.endswith(".clock"):
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+        return real(self, *a, **k)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", cannot)
+        designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")  # a new design; its 201 stands
+    assert (uploads / "my_upload.clock").read_bytes() == stale  # it is still there
+    assert "my_upload.clock" in caplog.text
+    assert designs.read_clock(uploads, "my_upload") is None
+    assert _listed_clock(uploads) is None
+    fake_repl.tt.clock_log.clear()
+    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
+
+
+def test_a_clock_file_of_an_earlier_upload_put_back_is_no_clock(uploads):
+    designs.store_upload(uploads, "my_upload", PRE)
+    designs.write_clock(uploads, "my_upload", 1000)
+    old = (uploads / "my_upload.clock").read_bytes()
+    designs.store_upload(uploads, "my_upload", PRE + b"2")
+    (uploads / "my_upload.clock").write_bytes(old)
+    assert designs.read_clock(uploads, "my_upload") is None
+    (uploads / "my_upload.clock").write_text('{"clock_hz": 1000}')  # made by hand: no upload named in it
+    assert designs.read_clock(uploads, "my_upload") is None
