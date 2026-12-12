@@ -79,3 +79,14 @@ def test_udev_rule_symlinks_rp2040_and_rp2350_cdc():
     assert 'ATTRS{idVendor}=="2e8a"' in rule
     assert 'ATTRS{idProduct}=="0005"' in rule  # RP2040 MicroPython CDC
     assert 'ATTRS{idProduct}=="000f"' in rule  # RP2350 MicroPython CDC
+
+
+def test_both_workflows_build_with_the_same_pinned_nfpm():
+    """Unpinned, a new nfpm release could change or break the package with no change here."""
+    import re
+
+    pins = {
+        name: re.findall(r"NFPM_VERSION: (v\d+\.\d+\.\d+)\b", (ROOT / ".github/workflows" / name).read_text())
+        for name in ("ci.yml", "build-deb.yml")
+    }
+    assert pins["ci.yml"] == pins["build-deb.yml"] and len(pins["ci.yml"]) == 1

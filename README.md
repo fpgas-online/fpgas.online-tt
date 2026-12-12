@@ -276,6 +276,58 @@ The KianV boot macro is a later phase; it too will be a task that goes
 *through* the bridge as a client — there is only ever one owner of the
 serial port.
 
+## Load a design of your own, from a shell on the Pi
+
+You have a bitstream for the iCE40UP5K of a Tiny Tapeout FPGA demo board,
+`my_design.bin`, on the board's Pi. Ask the daemon to load it: it stays
+running, so the board keeps its place on the site, and nothing is written to
+the board.
+
+1. Give the daemon the file, under a name of `a` to `z`, `0` to `9` and `_`:
+
+   ```bash
+   curl --fail-with-body -F name=my_design -F file=@my_design.bin http://localhost:8765/bitstream
+   ```
+
+   It answers `{"name": "my_design", "size": ..., "evicted": []}`.
+
+2. Load it, with the clock it needs in Hz:
+
+   ```bash
+   curl --fail-with-body --json '{"clock_hz": 10000000}' http://localhost:8765/designs/my_design/enable
+   ```
+
+   It answers with `"enabled": "my_design"` once the FPGA runs it, after a few
+   seconds. Send `{}` for a design that uses no clock from the board.
+
+The design is also in the list on the board's page, until the Pi restarts.
+Any other answer names what went wrong (the table of routes, above).
+
+### When the board does not answer
+
+Try these in order, and go on only if the board still does not load a design.
+
+1. **Load the design again.** If the board's SDK is not running, a load first
+   stops what runs on the microcontroller and starts the SDK.
+2. **Cut the board's power**: "Power-cycle board" on the board's page. It
+   turns the Pi off and on with the board, and everything on the Pi is lost.
+   The boot check then tests the board again, and its result is on the page.
+3. **Load without the SDK.** A board whose `main.py` or SDK files are missing
+   still answers at its prompt, and openFPGALoader needs no more than that. A
+   board that does not answer even there cannot be loaded this way. The design
+   always gets a 50 MHz clock: one that needs another clock cannot be run like
+   this. openFPGALoader needs the serial port for itself, so the daemon stops
+   meanwhile:
+
+   ```bash
+   sudo systemctl stop fpgas-tt
+   openFPGALoader -b tt_fpga -d /dev/ttboard my_design.bin
+   sudo systemctl start fpgas-tt
+   ```
+
+   Putting SDK files back is a write to the board, which no tool of ours does:
+   report the board to the site's operator.
+
 ## Install (on the Pi NFS root — done by fpgas.online-infra)
 
 ```bash

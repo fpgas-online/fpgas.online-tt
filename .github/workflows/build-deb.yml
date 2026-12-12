@@ -54,10 +54,14 @@ jobs:
 
       - name: Install nfpm
         env:
+          NFPM_VERSION: v2.47.0 # the same in ci.yml and build-deb.yml (tests/test_packaging.py)
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo goreleaser/nfpm --pattern 'nfpm_*_Linux_x86_64.tar.gz' --dir .
-          tar xzf nfpm_*.tar.gz nfpm
+          set -euo pipefail
+          gh release download "$NFPM_VERSION" --repo goreleaser/nfpm \
+            --pattern 'nfpm_*_Linux_x86_64.tar.gz' --pattern checksums.txt --dir .
+          grep '_Linux_x86_64\.tar\.gz$' checksums.txt | sha256sum -c -
+          tar xzf nfpm_*_Linux_x86_64.tar.gz nfpm
           chmod +x nfpm
 
       - name: Build deb (arch all)

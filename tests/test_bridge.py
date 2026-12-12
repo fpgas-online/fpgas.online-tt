@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from fpgas_tt import bridge as bridge_module
 from fpgas_tt.bridge import MAX_CLIENT_BUFFER, BoardNotPresent, Bridge
 
 
@@ -216,3 +217,46 @@ async def test_dropped_client_buffer_is_released(fake_board, bridge):
     assert await asyncio.wait_for(slow.read(), 2) is None
     assert slow.buffered == 0  # queued-but-unread bytes are accounted as gone
     fast.close()
+
+
+class _Port:
+    """The two ends `Bridge._pump` uses, with what is still waiting in the port's receive buffer."""
+
+    def __init__(self, reads: list[bytes]) -> None:
+        self.reads = reads
+        self.transport = self.serial = self
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self.reads[0]) if self.reads else 0
+
+    async def read(self, n: int) -> bytes:
+        return self.reads.pop(0) if self.reads else b""
+
+
+@pytest.mark.parametrize(
+    ("reads", "chunks"),
+    [
+        ([b"a", b"b", b"c"], [b"abc"]),  # what is waiting already reaches the clients in one piece
+        ([b"x"] * (bridge_module.MAX_COALESCE_READS + 3), [b"x" * (bridge_module.MAX_COALESCE_READS + 1), b"xx"]),
+        ([b"y" * bridge_module.MAX_COALESCE_BYTES, b"z"], [b"y" * bridge_module.MAX_COALESCE_BYTES, b"z"]),
+    ],
+    ids=["a burst", "at most MAX_COALESCE_READS more reads", "at most MAX_COALESCE_BYTES"],
+)
+async def test_reads_that_are_waiting_are_joined_up_to_a_limit(monkeypatch, reads, chunks):
+    bridge = Bridge("/dev/none")
+    sent: list[bytes] = []
+    monkeypatch.setattr(bridge, "_fanout", sent.append)
+    port = _Port(list(reads))
+    await bridge._pump(port, port)
+    assert sent == chunks
+
+
+async def test_a_port_that_cannot_say_what_is_waiting_is_read_one_piece_at_a_time(monkeypatch):
+    bridge = Bridge("/dev/none")
+    sent: list[bytes] = []
+    monkeypatch.setattr(bridge, "_fanout", sent.append)
+    port = _Port([b"a", b"b"])
+    port.transport = object()  # no .serial, as a transport that is not pyserial's
+    await bridge._pump(port, port)
+    assert sent == [b"a", b"b"]
