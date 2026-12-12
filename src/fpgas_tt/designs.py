@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -61,6 +62,18 @@ IDLE_NAME = "idle_display"
 # Ruling BA: ui_in pins are tied to uio on the Welland HAT, so only a library entry, whose mask the harness
 # published, may have them driven.
 UI_IN_LIBRARY_ONLY = "ui_in is only for VGA library designs"
+# The clocks a load may ask for, in Hz. The most is what the board can make, not what looks round: the SDK's
+# `clock_project_PWM` (SDK 3.1.0) runs the RP system clock at twice the asked frequency (it needs a divider of at
+# least 2) and that clock stops at 250 MHz, so 125 MHz is the most. Above it the SDK logs an error and goes on
+# with whatever clock it had (or none): it neither raises nor says so, so the daemon refuses such a clock
+# before it touches the board. Nothing in this repository checks a demo's or a library entry's own clock (the
+# demo index's `clock_hz` is only listed, the library's metadata is the site's); the clock of a load is checked
+# here, whoever asked for it, and no bundled demo is above the limit (tests/test_designs.py).
+CLOCK_HZ_MIN, CLOCK_HZ_MAX = 1, 125_000_000
+# An upload's clock is kept beside it, in the uploads directory, as `<name>.clock`: a name never has a dot, so
+# this is never an upload's name (an upload is `<name>.bin`), and it is never read as a design.
+CLOCK_SUFFIX = ".clock"
+CLOCK_FILE_MAX_BYTES = 256  # `{"clock_hz": 125000000}` is 23; a bigger file is not one of ours
 
 class ValidationError(Exception):
     def __init__(self, message: str, status: int = 400) -> None:
@@ -104,9 +117,12 @@ def load_demo_index(demos_dir: Path) -> dict[str, dict]:
     return out
 
 
-def _meta(name: str, demos: dict[str, dict], library_sizes: dict[str, int]) -> dict:
+def _meta(
+    name: str, demos: dict[str, dict], library_sizes: dict[str, int], upload_clocks: dict[str, int | None]
+) -> dict:  # fmt: skip
     """A listed design. `name` is a demo when the demo is really here (design_names), else a library entry,
-    else an upload. A library entry has an upload's "unknown" placeholders, plus its size: its real metadata
+    else an upload, whose `clock_hz` is the one it was last loaded with (None: none was given). A library entry
+    has an upload's "unknown" placeholders, plus its size: its real metadata
     is in the site's copy of the library index, never here."""
     d = demos.get(name)
     if d is not None:
@@ -116,7 +132,7 @@ def _meta(name: str, demos: dict[str, dict], library_sizes: dict[str, int]) -> d
                "clock_hz": None, "pinout": {}}
     if name in library_sizes:
         return {**unknown, "source": "library", "size": library_sizes[name]}
-    return {**unknown, "source": "upload"}
+    return {**unknown, "source": "upload", "clock_hz": upload_clocks.get(name)}
 
 
 # -- validation --
@@ -154,6 +170,85 @@ def _demo_file(demos_dir: Path, name: str) -> Path:
 
 def _upload_file(uploads_dir: Path, name: str) -> Path:
     return Path(uploads_dir) / f"{name}.bin"
+
+
+def _clock_file(uploads_dir: Path, name: str) -> Path:
+    return Path(uploads_dir) / f"{name}{CLOCK_SUFFIX}"
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def read_clock(uploads_dir: Path, name: str) -> int | None:
+    """The clock upload `name` was last loaded with, in Hz, or None when none was kept. A file that is not a
+    plain file of ours (a link, a directory, too big, not JSON, no integer `clock_hz` from 0 to CLOCK_HZ_MAX) is
+    no clock, and is logged."""
+    if not NAME_RE.match(name or ""):
+        return None
+    path = _clock_file(uploads_dir, name)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        log.warning("uploads: %s cannot be read (%s); no clock", path, exc)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        log.warning("uploads: %s is not a plain file; no clock", path)
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(CLOCK_FILE_MAX_BYTES + 1)
+        if len(raw) > CLOCK_FILE_MAX_BYTES:
+            raise ValueError("too big")
+        doc = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+        hz = doc.get("clock_hz") if isinstance(doc, dict) else None
+        if isinstance(hz, bool) or not isinstance(hz, int) or not 0 <= hz <= CLOCK_HZ_MAX:
+            raise ValueError(f"clock_hz is {hz!r}")
+    except (OSError, ValueError, RecursionError) as exc:  # UnicodeDecodeError is a ValueError
+        log.warning("uploads: %s is damaged (%s); no clock", path, exc)
+        return None
+    return hz
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    """Which file `path` is, so that a clock is kept only for the very file that was loaded: a new upload under
+    the same name is a new file."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _forget_clock(uploads_dir: Path, name: str) -> None:
+    _clock_file(uploads_dir, name).unlink(missing_ok=True)  # a link is removed, never followed
+
+
+def _write_clock_locked(uploads_dir: Path, name: str, hz: int) -> None:
+    fd, tmp = tempfile.mkstemp(dir=uploads_dir, prefix=f".{name}{CLOCK_SUFFIX}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"clock_hz": int(hz)}, f)
+        os.replace(tmp, _clock_file(uploads_dir, name))
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def write_clock(uploads_dir: Path, name: str, hz: int, *, stamp: tuple[int, int, int] | None = None) -> bool:
+    """Keep `hz` as the clock of upload `name`, whole or not at all. With `stamp` (from `_read_design`) only if the
+    upload is still the file that was loaded; without an upload there is nothing to keep it for. Returns whether
+    it was kept."""
+    uploads_dir = Path(uploads_dir)
+    with _STORE_LOCK:
+        now = _stamp(_upload_file(uploads_dir, name))
+        if now is None or (stamp is not None and now != stamp):
+            return False
+        _write_clock_locked(uploads_dir, name, hz)
+        return True
 
 
 def _upload_names(uploads_dir: Path) -> list[str]:
@@ -207,6 +302,7 @@ def store_upload(uploads_dir: Path, name: str, data: bytes, keep: int = MAX_UPLO
     uploads_dir = Path(uploads_dir)
     with _STORE_LOCK:  # one upload at a time: two making room at once would remove each other's files
         uploads_dir.mkdir(parents=True, exist_ok=True)
+        _forget_clock(uploads_dir, name)  # a new upload is a new design: before it appears, never after
         fd, tmp = tempfile.mkstemp(dir=uploads_dir, prefix=f".{name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -219,8 +315,19 @@ def store_upload(uploads_dir: Path, name: str, data: bytes, keep: int = MAX_UPLO
         others.sort(key=lambda n: (_upload_file(uploads_dir, n).stat().st_mtime, n))
         evicted = others[: max(0, len(others) - (keep - 1))]
         for n in evicted:
+            _forget_clock(uploads_dir, n)
             _upload_file(uploads_dir, n).unlink(missing_ok=True)
+        _drop_orphan_clocks(uploads_dir)
         return evicted
+
+
+def _drop_orphan_clocks(uploads_dir: Path) -> None:
+    """Under the lock: a clock whose upload is not here (a store cut short) is removed."""
+    files = set(os.listdir(uploads_dir))
+    for f in files:
+        base = f[: -len(CLOCK_SUFFIX)]
+        if f.endswith(CLOCK_SUFFIX) and NAME_RE.match(base) and f"{base}.bin" not in files:
+            _forget_clock(uploads_dir, base)
 
 
 # -- snippets --
@@ -412,22 +519,32 @@ def _listing(demos_dir: Path, uploads_dir: Path, library_dir: Path | None) -> tu
     demos = load_demo_index(demos_dir)
     # the library is read once, for its names, sizes and total; its .bin files are never hashed here
     sizes = {e["id"]: e["bin_bytes"] for e in library.entries(library_dir)} if library_dir is not None else {}
-    names = _demos_here(demos_dir) | set(sizes) | set(_upload_names(uploads_dir))
-    return [_meta(n, demos, sizes) for n in sorted(names)], sum(sizes.values())
+    uploads = _upload_names(uploads_dir)
+    names = _demos_here(demos_dir) | set(sizes) | set(uploads)
+    clocks = {n: read_clock(uploads_dir, n) for n in uploads if n not in demos and n not in sizes}
+    return [_meta(n, demos, sizes, clocks) for n in sorted(names)], sum(sizes.values())
 
 
-def _read_design(demos_dir: Path, uploads_dir: Path, name: str, library_dir: Path | None = None) -> tuple[bytes, bool]:
-    """The bytes of design `name`, and whether they are a library entry's. Reading a library entry counts as
-    using it: its LRU time is refreshed."""
+def _read_design(
+    demos_dir: Path, uploads_dir: Path, name: str, library_dir: Path | None = None
+) -> tuple[bytes, bool, tuple[int, int, int] | None, int | None]:  # fmt: skip
+    """The bytes of design `name`, whether they are a library entry's, and for an upload only: which file it
+    was (`_stamp`) and the clock it was last loaded with. Reading a library entry counts as using it: its LRU
+    time is refreshed. An upload and its clock are read under the store's lock, so that they are one upload's."""
     path = design_file(demos_dir, uploads_dir, name, library_dir=library_dir)
+    stamp = clock = None
     try:
-        data = path.read_bytes()
+        if path == _upload_file(uploads_dir, name):
+            with _STORE_LOCK:
+                data, stamp, clock = path.read_bytes(), _stamp(path), read_clock(uploads_dir, name)
+        else:
+            data = path.read_bytes()
     except FileNotFoundError as exc:  # removed to make room, between finding it and reading it
         raise DesignNotFound(name) from exc
     is_library = library_dir is not None and path == library.bin_path(library_dir, name)
     if is_library:
         library.touch(library_dir, name)
-    return data, is_library
+    return data, is_library, stamp, clock
 
 
 async def ensure_sdk(runner: ReplRunner) -> None:
@@ -475,8 +592,13 @@ async def enable_design(
     outside its mask. They are only for a library entry (Ruling BA): for a demo or an upload, any value, or
     `ui_in_given` (the request carried either key, even as null or 0), is a ValidationError before the board
     is touched."""
+    if clock_hz is not None and not 0 <= clock_hz <= CLOCK_HZ_MAX:  # the board cannot make it: do not ask
+        raise ValidationError(f"clock_hz must be at most {CLOCK_HZ_MAX} Hz")
     # design_file refuses a name the Pi could never have before anything goes near the board.
-    data, is_library = await asyncio.to_thread(_read_design, demos_dir, uploads_dir, name, library_dir)
+    data, is_library, stamp, stored = await asyncio.to_thread(_read_design, demos_dir, uploads_dir, name, library_dir)
+    given = clock_hz
+    if clock_hz is None:
+        clock_hz = stored  # an upload without a clock of this request runs at the one it was last loaded with
     if not is_library and (ui_in_given or ui_in is not None or ui_in_mask):
         raise ValidationError(UI_IN_LIBRARY_ONLY)
     started = time.monotonic() - waited
@@ -491,6 +613,9 @@ async def enable_design(
                                      library=is_library, overall=left)  # fmt: skip
     except TimeoutError as exc:
         raise ReplError("the load did not finish in time") from exc
+    if stamp is not None and given is not None:
+        # only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded
+        await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
     return {"enabled": name, "clock_hz": clock_hz, "ui_in": ui_in, "ui_in_mask": ui_in_mask,
             "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
             "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip

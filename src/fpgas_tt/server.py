@@ -76,7 +76,7 @@ MULTIPART_CHUNK = 8192
 MULTIPART_NAME_MAX_BYTES = 256  # far more than NAME_RE's own 40-char cap ever needs
 LIBRARY_META_MAX_BYTES = 4096  # a pushed entry's meta: {"id", "bin_sha256", "bin_bytes"} needs about 150
 LIBRARY_PARTS = "multipart form with parts 'meta' and 'file' required"
-CLOCK_HZ_MIN, CLOCK_HZ_MAX = 1, 200_000_000
+CLOCK_HZ_MIN, CLOCK_HZ_MAX = designs.CLOCK_HZ_MIN, designs.CLOCK_HZ_MAX  # the most the board can make
 # ANSI escapes and other non-printable bytes (board output, possibly
 # corrupted by interference) must not reach an HTTP client verbatim; \n is
 # kept so multi-line detail is still readable.

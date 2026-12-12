@@ -830,3 +830,198 @@ async def test_ui_in_is_only_for_library_designs(runner, fake_repl, uploads, lib
                                     ui_in_mask=mask, ui_in_given=given)  # fmt: skip
     assert (ei.value.status, str(ei.value)) == (400, "ui_in is only for VGA library designs")
     assert fake_repl.transcript == b""  # refused before the board was asked
+
+
+# -- an upload keeps the clock it was last loaded with (issue 30) --
+UP_BYTES = PRE + b"an upload that needs a clock"
+
+
+async def _load(runner, uploads, hz=None, name="my_upload", **kwargs):
+    return await designs.enable_design(runner, name, hz, DEMOS, uploads, **kwargs)
+
+
+def _listed_clock(uploads, name="my_upload"):
+    listing, _ = designs._listing(DEMOS, uploads, None)
+    return {d["name"]: d["clock_hz"] for d in listing}[name]
+
+
+async def test_an_upload_has_no_clock_until_one_was_given_and_loaded(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    assert _listed_clock(uploads) is None
+    assert (await _load(runner, uploads))["clock_hz"] is None  # none ever given: the SDK's own 100 Hz, said as null
+    assert fake_repl.tt.clock_log == [] and _listed_clock(uploads) is None
+    assert (await _load(runner, uploads, 10_000_000))["clock_hz"] == 10_000_000
+    assert _listed_clock(uploads) == 10_000_000
+    listed = (await designs.list_designs(runner, DEMOS, uploads))["designs"]
+    assert [d["clock_hz"] for d in listed if d["name"] == "my_upload"] == [10_000_000]
+
+
+async def test_an_enable_without_a_clock_uses_the_stored_one_and_a_given_one_replaces_it(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    again = await _load(runner, uploads)
+    assert again["clock_hz"] == 10_000_000  # the clock really used, not null
+    assert fake_repl.tt.clock_log == [10_000_000, 10_000_000] and fake_repl.tt.clock_hz == 10_000_000
+    await _load(runner, uploads, 2_000_000)
+    assert _listed_clock(uploads) == 2_000_000
+    assert (await _load(runner, uploads))["clock_hz"] == 2_000_000
+
+
+async def test_the_stored_clock_is_on_the_pi_beside_the_upload_and_never_on_the_board(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    before = board_tree(fake_repl)
+    await _load(runner, uploads, 10_000_000)
+    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin", "my_upload.clock"]
+    assert board_tree(fake_repl) == before
+
+
+async def test_a_failed_load_stores_no_clock_and_keeps_the_old_one(runner, fake_repl, uploads, monkeypatch):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 1_000_000)
+    real = designs._load_steps
+
+    def corrupted(name, data, clock_hz, **kwargs):
+        steps = real(name, data, clock_hz, **kwargs)
+        return [*steps[:-1], "_fo_buf[5] ^= 0xff\n", steps[-1]]
+
+    monkeypatch.setattr(designs, "_load_steps", corrupted)
+    with pytest.raises(ReplError):
+        await _load(runner, uploads, 5_000_000)
+    assert _listed_clock(uploads) == 1_000_000
+    designs.store_upload(uploads, "other", UP_BYTES)
+    with pytest.raises(ReplError):
+        await _load(runner, uploads, 5_000_000, name="other")
+    assert _listed_clock(uploads, "other") is None
+    assert not (uploads / "other.clock").exists()
+
+
+async def test_a_new_upload_under_the_same_name_forgets_the_clock(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")
+    assert _listed_clock(uploads) is None and not (uploads / "my_upload.clock").exists()
+    fake_repl.tt.clock_log.clear()
+    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
+
+
+async def test_a_clock_is_not_stored_for_a_design_replaced_while_it_loaded(runner, fake_repl, uploads, monkeypatch):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    real = designs.load_design
+
+    async def replaced_meanwhile(*args, **kwargs):
+        out = await real(*args, **kwargs)
+        designs.store_upload(uploads, "my_upload", UP_BYTES + b"a new design")
+        return out
+
+    monkeypatch.setattr(designs, "load_design", replaced_meanwhile)
+    await _load(runner, uploads, 10_000_000)
+    assert _listed_clock(uploads) is None  # the clock was for the design that is gone
+
+
+def test_removing_an_upload_to_make_room_removes_its_clock(uploads):
+    for i, name in enumerate(("up_old", "up_mid", "up_new")):
+        designs.store_upload(uploads, name, PRE + bytes([i]), keep=4)
+        os.utime(uploads / f"{name}.bin", (1000 + i, 1000 + i))
+        designs.write_clock(uploads, name, 1000 * (i + 1))
+    assert designs.store_upload(uploads, "up_newest", PRE, keep=2) == ["up_old", "up_mid"]
+    assert sorted(p.name for p in uploads.iterdir()) == ["up_new.bin", "up_new.clock", "up_newest.bin"]
+
+
+def test_a_clock_file_is_never_a_design_nor_counts_against_the_limit(uploads):
+    for name in ("a", "a_clock", "clock"):
+        designs.store_upload(uploads, name, PRE)
+        designs.write_clock(uploads, name, 5)
+    (uploads / "orphan.clock").write_text('{"clock_hz": 5}')  # its upload is gone
+    (uploads / "x.clock.bin").write_bytes(PRE)  # not a name: never offered
+    assert designs.design_names(DEMOS, uploads) == ["a", "a_clock", "clock", "tt_um_demo_a", "tt_um_demo_b"]
+    assert designs.has_upload(uploads, "a") and not designs.has_upload(uploads, "orphan")
+    # three uploads, keep=3: nothing is evicted although there are six files; the orphan clock goes
+    assert designs.store_upload(uploads, "a", PRE + b"2", keep=3) == []
+    assert not (uploads / "orphan.clock").exists()
+    assert designs.read_clock(uploads, "a") is None  # replaced under the same name
+    assert designs.read_clock(uploads, "a_clock") == 5 and designs.read_clock(uploads, "clock") == 5
+
+
+def test_a_clock_is_stored_whole_or_not_at_all(uploads, monkeypatch):
+    designs.store_upload(uploads, "my_upload", PRE)
+    designs.write_clock(uploads, "my_upload", 1000)
+
+    def fails(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(designs.os, "replace", fails)
+        with pytest.raises(OSError):
+            designs.write_clock(uploads, "my_upload", 2000)
+    assert designs.read_clock(uploads, "my_upload") == 1000
+    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin", "my_upload.clock"]  # no temporary file
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"garbage", b"[]", b'{"clock_hz": "10"}', b'{"clock_hz": true}', b'{"clock_hz": 1.5}',
+     b'{"clock_hz": -1}', b'{"clock_hz": 125000001}', b'{"clock_hz": null}', b"{}", b"\xff\xfe",
+     b'{"clock_hz": 5}' + b" " * 4096, b'{"clock_hz": NaN}', b'{"clock_hz": 5'],
+)  # fmt: skip
+def test_a_damaged_or_hostile_clock_file_is_no_clock_and_is_logged(uploads, caplog, content):
+    designs.store_upload(uploads, "my_upload", PRE)
+    (uploads / "my_upload.clock").write_bytes(content)
+    assert designs.read_clock(uploads, "my_upload") is None
+    assert "my_upload.clock" in caplog.text
+
+
+def test_a_clock_file_that_is_a_link_or_a_directory_is_no_clock(uploads, caplog, tmp_path):
+    designs.store_upload(uploads, "my_upload", PRE)
+    (tmp_path / "elsewhere").write_text('{"clock_hz": 5}')
+    (uploads / "my_upload.clock").symlink_to(tmp_path / "elsewhere")
+    assert designs.read_clock(uploads, "my_upload") is None
+    (uploads / "my_upload.clock").unlink()
+    (uploads / "my_upload.clock").mkdir()
+    assert designs.read_clock(uploads, "my_upload") is None
+    assert designs.read_clock(uploads, "../x") is None and designs.read_clock(uploads, "") is None
+    (uploads / "my_upload.clock").rmdir()
+    (uploads / "my_upload.clock").symlink_to(tmp_path / "elsewhere")
+    designs.store_upload(uploads, "my_upload", PRE + b"2")  # replacing it removes the link, not what it points to
+    assert not (uploads / "my_upload.clock").exists() and (tmp_path / "elsewhere").exists()
+
+
+async def test_a_hostile_clock_file_loads_with_no_clock(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    (uploads / "my_upload.clock").write_text('{"clock_hz": 999999999999}')
+    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
+    assert _listed_clock(uploads) is None
+
+
+async def test_demos_and_library_designs_get_the_clock_they_were_given_and_never_a_stored_one(
+    runner, fake_repl, uploads, lib
+):
+    uploads.mkdir()
+    (uploads / "tt_um_demo_a.clock").write_text('{"clock_hz": 7}')  # a name an upload could have had earlier
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    (uploads / f"{id}.clock").write_text('{"clock_hz": 7}')
+    for name in ("tt_um_demo_a", id):
+        assert (await _load(runner, uploads, name=name, library_dir=lib))["clock_hz"] is None
+        assert (await _load(runner, uploads, 3000, name=name, library_dir=lib))["clock_hz"] == 3000
+    assert fake_repl.tt.clock_log == [3000, 3000]
+    assert (uploads / "tt_um_demo_a.clock").read_text() == '{"clock_hz": 7}'  # not written, not read
+    listing, _ = designs._listing(DEMOS, uploads, lib)
+    assert {d["name"]: d["clock_hz"] for d in listing}["tt_um_demo_a"] == 1000  # from index.json
+
+
+def test_the_clock_limit_is_what_the_pwm_clock_can_make():
+    assert (designs.CLOCK_HZ_MIN, designs.CLOCK_HZ_MAX) == (1, 125_000_000)
+
+
+async def test_a_clock_above_the_limit_is_refused_before_the_board_is_touched(runner, fake_repl, uploads):
+    for hz in (125_000_001, 200_000_000, -1):
+        with pytest.raises(ValidationError):
+            await _load(runner, uploads, hz, name="tt_um_demo_a")
+    assert fake_repl.transcript == b""
+    assert (await _load(runner, uploads, 125_000_000, name="tt_um_demo_a"))["clock_hz"] == 125_000_000
+
+
+def test_no_bundled_demo_is_above_the_clock_limit():
+    for name, d in designs.load_demo_index(DEMOS).items():
+        assert d.get("clock_hz") is None or d["clock_hz"] <= designs.CLOCK_HZ_MAX, name
+

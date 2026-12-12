@@ -520,7 +520,7 @@ async def test_enable_rejects_non_matching_name_before_touching_repl(fpga_client
 
 @pytest.mark.parametrize(
     "clock_hz",
-    [True, "100", 0, -1, 200_000_001, 3.5],
+    [True, "100", 0, -1, 125_000_001, 200_000_000, 3.5],
 )
 async def test_enable_rejects_invalid_clock_hz(fpga_client, clock_hz):
     resp = await fpga_client.post("/designs/some_name/enable", json={"clock_hz": clock_hz})
@@ -856,3 +856,28 @@ async def test_the_readmes_commands_load_a_design_of_your_own(fpga_client, fake_
     assert answers[0] == {"name": "my_design", "size": len(bitstream), "evicted": []}
     assert (answers[1]["enabled"], answers[1]["clock_hz"]) == ("my_design", 10000000)
     assert fake_repl.loaded[-1][1] == bitstream and board_tree(fake_repl) == before
+
+
+async def _upload(client, name="my_design"):
+    form = aiohttp.FormData()
+    form.add_field("name", name)
+    form.add_field("file", ICE40_PREAMBLE + b"\x01" * 100, filename=f"{name}.bin")
+    assert (await client.post("/bitstream", data=form)).status == 201
+
+
+async def _listed_clock(client, name="my_design"):
+    body = await (await client.get("/designs")).json()
+    return {d["name"]: d["clock_hz"] for d in body["designs"]}[name]
+
+
+async def test_an_upload_keeps_its_clock_for_the_next_run(fpga_client, fake_repl):
+    await _upload(fpga_client)
+    assert await _listed_clock(fpga_client) is None
+    resp = await fpga_client.post("/designs/my_design/enable", json={"clock_hz": 125_000_000})  # the most
+    assert resp.status == 200 and (await resp.json())["clock_hz"] == 125_000_000
+    assert await _listed_clock(fpga_client) == 125_000_000
+    resp = await fpga_client.post("/designs/my_design/enable", json={})  # Run again: no clock in the body
+    assert (await resp.json())["clock_hz"] == 125_000_000
+    assert fake_repl.tt.clock_log == [125_000_000, 125_000_000]
+    await _upload(fpga_client)  # a new upload under the name is a new design
+    assert await _listed_clock(fpga_client) is None
