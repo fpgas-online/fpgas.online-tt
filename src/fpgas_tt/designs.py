@@ -76,14 +76,17 @@ IDLE_NAME = "idle_display"
 # published, may have them driven.
 UI_IN_LIBRARY_ONLY = "ui_in is only for VGA library designs"
 # A clock is read back after the SDK has set it, and must be what was asked for within this tolerance: the larger
-# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1 % of the clock. The SDK
-# cannot make every clock exactly: it picks the RP system clock in steps of 1 MHz (2 MHz above 136 MHz) and an
-# even divisor of it, and only warns when the best it finds is not exact (SDK 3.1.0, `_get_best_rp2040_freq`:
-# the 25.175 MHz of the VGA library comes out at 25.2 MHz, 0.1 % off). 1 % is ten times that, and far below what
-# a clock that was not set shows: the old clock, or none (0 Hz), differs from the one asked for by orders of
-# magnitude, except for an old clock within 1 % of the new one, which cannot be told apart and is not claimed
-# to be. (This is a choice, not a figure from the SDK: the PWM's own rounding is in the board's firmware.)
-CLOCK_TOLERANCE_REL = 0.01
+# of 1 Hz (the SDK's own threshold for logging "requested" and "actual" apart) and 1.5 % of the clock. The
+# SDK cannot make every clock exactly (SDK 3.1.0; the boards run 3.1.1, whose demoboard.py is the same). It picks
+# the RP system clock in steps of 1 MHz, and of 2 MHz above 136 MHz (`_get_best_rp2040_freq`), and for a clock
+# above 68 MHz the only divisor is 2, so the system clock is twice the clock rounded down to a 2 MHz step: the
+# clock made is lower by up to 1 MHz, which is (f - 68 MHz) / f for f between 68 and 69 MHz and at most 1/69 =
+# 1.449 % (68.9 MHz runs at 68 MHz). Below 68 MHz the SDK's search finds a divisor within 0.8 % (25.175 MHz runs
+# at 25.25 MHz, 0.30 % off). tests/test_designs.py runs the SDK's arithmetic (copied into tests/fakerepl.py) over
+# 20 000 clocks and every clock from 68 to 70 MHz and checks both bounds. 1.5 % is above the worst case. It is
+# far below what a clock that was not set shows (the old clock, or none, differs by orders of magnitude), except
+# for an old clock within 1.5 % of the new one, which cannot be told apart and is not claimed to be.
+CLOCK_TOLERANCE_REL = 0.015
 CLOCK_TOLERANCE_ABS_HZ = 1
 # Below this the SDK clocks with a PIO state machine and not with the PWM. `tt.auto_clocking_freq` then only
 # gives back the value the PIO clock was started with: it is not a measurement, so nothing is compared and
@@ -685,7 +688,7 @@ async def enable_design(
     if stamp is not None and given is not None:
         # only a load that succeeded, with the clock it was given, is kept; and only for the file that was loaded
         await asyncio.to_thread(write_clock, uploads_dir, name, given, stamp=stamp)
-    return {"enabled": name, "clock_hz": clock_hz, "ui_in": ui_in, "ui_in_mask": ui_in_mask,
+    return {"enabled": name, "clock_hz": clock_hz, "clock_hz_actual": pins["clock_actual"], "ui_in": ui_in, "ui_in_mask": ui_in_mask,
             "ui_in_driven": pins["ui_in_driven"], "ui_in_held": pins["ui_in_held"],
             "ui_in_inputs": pins["ui_in_inputs"], "released": pins["released"]}  # fmt: skip
 
@@ -707,9 +710,10 @@ def _line(lines: list[str], prefix: str, out: str) -> dict | None:
     return reply
 
 
-def _check_clock(name: str, asked: int, reply: dict | None, out: str) -> None:
+def _check_clock(name: str, asked: int, reply: dict | None, out: str) -> int | None:
     """Raise ClockNotSet when the board's `clock=` line says the SDK did not set `asked`, ReplError when it does
-    not say. The design is loaded in both cases: the message says so."""
+    not say. The design is loaded in both cases: the message says so. Returns the clock the SDK reports (None
+    below 3 Hz, where it gives none)."""
     if reply is None:
         raise ReplError("the board did not say which clock runs", out)
     error, actual = reply.get("error"), reply.get("actual")
@@ -719,15 +723,20 @@ def _check_clock(name: str, asked: int, reply: dict | None, out: str) -> None:
         raise ReplError("the board's clock line is not what the daemon asked for", out)
     if actual is None and error is None and asked >= PIO_CLOCK_BELOW_HZ:
         raise ReplError("the board did not say which clock runs", out)
-    runs = "no clock runs" if actual == 0 else (f"{actual} Hz runs" if actual is not None else "what runs is not known")
+    # What the SDK reports is what is read from its own PWM object: after a failed clock call that can be the
+    # object of an earlier clock, so it is not claimed to be what the pin does.
+    reports = "the SDK reports no clock" if actual == 0 else (
+        f"the SDK reports {actual} Hz" if actual is not None else "what the SDK reports could not be read"
+    )  # fmt: skip
     if error is not None:
         raise ClockNotSet(
-            "the clock was not set", f"asked for {asked} Hz and the SDK failed ({error}); {runs}. {name} is loaded"
+            "the clock was not set", f"asked for {asked} Hz and the SDK failed ({error}); {reports}. {name} is loaded"
         )
     if actual is not None and not clock_matches(asked, actual):
         raise ClockNotSet(
-            "the clock was not set", f"asked for {asked} Hz, the SDK did not set it: {runs}. {name} is loaded"
+            "the clock was not set", f"asked for {asked} Hz, the SDK did not set it: {reports}. {name} is loaded"
         )
+    return actual
 
 
 async def load_design(
@@ -755,15 +764,15 @@ async def load_design(
     released = _line(lines, "released=", outs[-1])
     if released is None:
         raise ReplError("the board did not say which ui_in pins it released", outs[-1])
-    clock = _line(lines, "clock=", outs[-1]) if clock_hz is not None else None
+    actual = None
     if clock_hz is not None:
-        _check_clock(name, clock_hz, clock, outs[-1])
+        actual = _check_clock(name, clock_hz, _line(lines, "clock=", outs[-1]), outs[-1])
     driven = _line(lines, "ui_in=", outs[-1])
     if driven is None:
         if ui_in is not None and ui_in_mask:  # a drive block was sent: it must have answered
             raise ReplError("the board did not say which ui_in pins it drives", outs[-1])
         driven = {"driven": [], "held": []}
-    return {"released": _bits(released.get("released"), "released", outs[-1]),
+    return {"clock_actual": actual, "released": _bits(released.get("released"), "released", outs[-1]),
             "ui_in_driven": _bits(driven.get("driven"), "drives", outs[-1]),
             "ui_in_held": _bits(driven.get("held"), "left as inputs", outs[-1]),
             "ui_in_inputs": _bits(released.get("inputs"), "made inputs", outs[-1])}  # fmt: skip
