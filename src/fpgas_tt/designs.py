@@ -46,7 +46,8 @@ NAME_RE = re.compile(r"^[a-z0-9_]{1,40}\Z")  # \Z, not $: a trailing newline is 
 ICE40_PREAMBLE = b"\x7e\xaa\x99\x7e"
 PREAMBLE_WINDOW = 64
 CHUNK = 1024  # raw bytes per REPL step (1368 base64 chars on the wire)
-META_FIELDS = ("title", "author", "description", "docs_url", "repo_url")
+# `camera` is what a visitor sees on the board's camera after Run ("" from a demo package older than the line).
+META_FIELDS = ("title", "author", "description", "camera", "docs_url", "repo_url")
 # enable_design's overall REPL-session deadline: the site proxy in front of this daemon has its own read
 # timeouts (30s/45s), so the whole load (sending the bitstream, the SPI transfer, the clock) has to fail
 # cleanly before the shorter of those would reset the connection.
@@ -112,8 +113,7 @@ def _meta(name: str, demos: dict[str, dict], library_sizes: dict[str, int]) -> d
     if d is not None:
         return {"name": name, **{k: d.get(k, "") for k in META_FIELDS}, "clock_hz": d.get("clock_hz"),
                 "pinout": d.get("pinout") or {}, "source": "demo"}
-    unknown = {"name": name, "title": "", "author": "", "description": "", "docs_url": "", "repo_url": "",
-               "clock_hz": None, "pinout": {}}
+    unknown = {"name": name, **dict.fromkeys(META_FIELDS, ""), "clock_hz": None, "pinout": {}}
     if name in library_sizes:
         return {**unknown, "source": "library", "size": library_sizes[name]}
     return {**unknown, "source": "upload"}

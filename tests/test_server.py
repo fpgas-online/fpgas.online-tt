@@ -709,7 +709,7 @@ async def test_designs_has_top_level_library_key(aiohttp_client, bridge, fake_re
     body = await (await c.get("/designs")).json()
     assert body["library"] == {"max_bytes": 1 << 20, "used_bytes": 4096}
     assert body["designs"][-1] == {
-        "name": LIB_ID, "title": "", "author": "", "description": "", "docs_url": "", "repo_url": "",
+        "name": LIB_ID, "title": "", "author": "", "description": "", "camera": "", "docs_url": "", "repo_url": "",
         "clock_hz": None, "pinout": {}, "source": "library", "size": 4096,
     }  # fmt: skip
     resp = await c.post(f"/designs/{LIB_ID}/enable", json={"clock_hz": 25_175_000})
