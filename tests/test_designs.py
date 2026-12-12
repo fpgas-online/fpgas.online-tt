@@ -1,7 +1,9 @@
 import ast
 import asyncio
 import os
+import random
 import re
+import threading
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from fpgas_tt import designs, library, rpregs
 from fpgas_tt.bridge import Bridge
 from fpgas_tt.designs import ValidationError, validate_bitstream
 from fpgas_tt.repl import ReplError, ReplRunner
+from tests.fakerepl import sdk_pwm_clock
 from tests.test_library import ENTRIES
 
 DEMOS = Path(__file__).parent / "data" / "demos"
@@ -205,7 +208,7 @@ async def test_enable_design_loads_the_pis_file_through_the_sdk_and_writes_nothi
     before = board_tree(fake_repl)
     data = (DEMOS / "tt_um_demo_a.bin").read_bytes()
     out = await designs.enable_design(runner, "tt_um_demo_a", 1000, DEMOS, uploads)
-    assert out == {"enabled": "tt_um_demo_a", "clock_hz": 1000, **NO_UI_IN}
+    assert out == {"enabled": "tt_um_demo_a", "clock_hz": 1000, "clock_hz_actual": 1000, **NO_UI_IN}
     assert fake_repl.loaded == [("pi:tt_um_demo_a.bin", data)]  # the SDK's loader read exactly the Pi's bytes
     assert fake_repl.tt.shuttle.enable_log == ["tt_um_demo_a"] and fake_repl.tt.clock_log == [1000]
     assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] == "tt_um_demo_a"
@@ -239,7 +242,7 @@ async def test_enable_design_applies_explicit_zero_clock_hz(runner, fake_repl, u
     # clock_hz=0 is a legitimate explicit value, distinct from "no clock_hz
     # given" (clock_hz=None) -- it must still reach tt.clock_project_PWM.
     out = await designs.enable_design(runner, "tt_um_demo_a", 0, DEMOS, uploads)
-    assert out == {"enabled": "tt_um_demo_a", "clock_hz": 0, **NO_UI_IN}
+    assert out == {"enabled": "tt_um_demo_a", "clock_hz": 0, "clock_hz_actual": None, **NO_UI_IN}
     assert fake_repl.tt.clock_log == [0]
 
 
@@ -552,8 +555,9 @@ async def test_enable_reads_library_bin_and_touches_lru(runner, fake_repl, uploa
     library.store(lib, id, sha, data, 1 << 20)
     os.utime(lib / f"{id}.json", (1000, 1000))
     out = await designs.enable_design(runner, id, 25_175_000, DEMOS, uploads, library_dir=lib)
-    assert out == {"enabled": id, "clock_hz": 25_175_000, "ui_in": None, "ui_in_mask": 0, "ui_in_driven": [],
-                   "ui_in_held": [], "ui_in_inputs": list(range(8)), "released": []}  # a library load: all eight inputs
+    assert out == {"enabled": id, "clock_hz": 25_175_000, "clock_hz_actual": 25_250_000, "ui_in": None,
+                   "ui_in_mask": 0, "ui_in_driven": [], "ui_in_held": [],
+                   "ui_in_inputs": list(range(8)), "released": []}  # a library load: all eight inputs
     assert fake_repl.loaded == [(f"pi:{id}.bin", data)]
     assert (lib / f"{id}.json").stat().st_mtime > 1000
 
@@ -639,7 +643,8 @@ def test_no_drive_block_when_mask_zero():
     for kwargs in ({"ui_in": None, "ui_in_mask": 0}, {"ui_in": None, "ui_in_mask": 0, "library": True}):
         step = designs._load_steps("x", D, 1000, **kwargs)[-1]
         assert "raw_pin.value((" not in step and "print('ui_in='" not in step
-        assert step.endswith("tt.clock_project_PWM(1000)\nprint('enabled')\n")
+        assert step.endswith(designs.clock_code(1000) + "print('enabled')\n")
+        assert "tt.clock_project_PWM(1000)\n" in step
 
 
 def test_drive_block_never_touches_mode_or_clock():
@@ -671,6 +676,7 @@ def test_drive_block_never_touches_mode_or_clock():
     assert loop.index("raw_pin.value((1 >> _fo_i) & 1)") < loop.index("_fo_p.mode = Pin.OUT")
     at = step.index(drive)
     assert step.index("tt.clock_project_PWM(1000)\n") < at and step.index("finally:\n") < at
+    assert step.index("print('clock='") < at  # the clock is read back before the pins are driven
     assert step.splitlines()[-1] == "print('enabled')"
 
 
@@ -693,11 +699,12 @@ async def test_load_design_parses_released_driven_held(monkeypatch):
         'ui_in={"driven": [0], "held": []}\r\nenabled\r\n'
     )
     out = await designs.load_design(_Says(said), "x", D, None, ui_in=1, ui_in_mask=1, library=True)
-    assert out == {"released": [0], "ui_in_driven": [0], "ui_in_held": [], "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7]}
+    assert out == {"clock_actual": None, "released": [0], "ui_in_driven": [0], "ui_in_held": [],
+                   "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7]}
     assert parsed == ['{"released": [0], "inputs": [1, 2, 3, 4, 5, 6, 7]}', '{"driven": [0], "held": []}']
     # no drive block: nothing driven, nothing held
     out = await designs.load_design(_Says('released={"released": [], "inputs": []}\r\nenabled\r\n'), "x", D, None)
-    assert out == {"released": [], "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": []}
+    assert out == {"clock_actual": None, "released": [], "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": []}
     for bad in ("enabled\r\n", 'released={"released": [0], "inputs": [1]\r\nenabled\r\n',
                 'released={"released": [9], "inputs": []}\r\nenabled\r\n',
                 'released={"released": [true], "inputs": []}\r\nenabled\r\n',
@@ -726,7 +733,8 @@ async def test_release_reports_two_lists(runner, fake_repl, uploads, lib):
     assert fake_repl._globals["_fo_ui_driven"] == [0]
     outputs, latches = len(fake_repl.tt.made_outputs), len(fake_repl.tt.latch_writes)
     out = await designs.enable_design(runner, id, None, DEMOS, uploads, library_dir=lib, ui_in=1, ui_in_mask=1)
-    assert out == {"enabled": id, "clock_hz": None, "ui_in": 1, "ui_in_mask": 1, "ui_in_driven": [0],
+    assert out == {"enabled": id, "clock_hz": None, "clock_hz_actual": None, "ui_in": 1, "ui_in_mask": 1,
+                   "ui_in_driven": [0],
                    "ui_in_held": [], "ui_in_inputs": [1, 2, 3, 4, 5, 6, 7], "released": [0]}  # fmt: skip
     # bit 0 was discharged (latch 0) and released, then driven again; no other pin was made an output
     assert fake_repl.tt.latch_writes[latches:] == [(0, 0), (0, 1)]
@@ -830,3 +838,328 @@ async def test_ui_in_is_only_for_library_designs(runner, fake_repl, uploads, lib
                                     ui_in_mask=mask, ui_in_given=given)  # fmt: skip
     assert (ei.value.status, str(ei.value)) == (400, "ui_in is only for VGA library designs")
     assert fake_repl.transcript == b""  # refused before the board was asked
+
+
+# -- an upload keeps the clock it was last loaded with (issue 30) --
+UP_BYTES = PRE + b"an upload that needs a clock"
+
+
+async def _load(runner, uploads, hz=None, name="my_upload", **kwargs):
+    return await designs.enable_design(runner, name, hz, DEMOS, uploads, **kwargs)
+
+
+def _listed_clock(uploads, name="my_upload"):
+    listing, _ = designs._listing(DEMOS, uploads, None)
+    return {d["name"]: d["clock_hz"] for d in listing}[name]
+
+
+async def test_an_upload_has_no_clock_until_one_was_given_and_loaded(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    assert _listed_clock(uploads) is None
+    assert (await _load(runner, uploads))["clock_hz"] is None  # none given: null
+    assert fake_repl.tt.clock_log == [] and _listed_clock(uploads) is None
+    assert (await _load(runner, uploads, 10_000_000))["clock_hz"] == 10_000_000
+    assert _listed_clock(uploads) == 10_000_000
+    listed = (await designs.list_designs(runner, DEMOS, uploads))["designs"]
+    assert [d["clock_hz"] for d in listed if d["name"] == "my_upload"] == [10_000_000]
+
+
+async def test_an_enable_without_a_clock_uses_the_stored_one_and_a_given_one_replaces_it(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    again = await _load(runner, uploads)
+    assert again["clock_hz"] == 10_000_000  # the clock really used, not null
+    assert fake_repl.tt.clock_log == [10_000_000, 10_000_000] and fake_repl.tt.clock_hz == 10_000_000
+    await _load(runner, uploads, 2_000_000)
+    assert _listed_clock(uploads) == 2_000_000
+    assert (await _load(runner, uploads))["clock_hz"] == 2_000_000
+
+
+
+
+async def test_a_failed_load_stores_no_clock_and_keeps_the_old_one(runner, fake_repl, uploads, monkeypatch):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 1_000_000)
+    real = designs._load_steps
+
+    def corrupted(name, data, clock_hz, **kwargs):
+        steps = real(name, data, clock_hz, **kwargs)
+        return [*steps[:-1], "_fo_buf[5] ^= 0xff\n", steps[-1]]
+
+    monkeypatch.setattr(designs, "_load_steps", corrupted)
+    with pytest.raises(ReplError):
+        await _load(runner, uploads, 5_000_000)
+    assert _listed_clock(uploads) == 1_000_000
+    designs.store_upload(uploads, "other", UP_BYTES)
+    with pytest.raises(ReplError):
+        await _load(runner, uploads, 5_000_000, name="other")
+    assert _listed_clock(uploads, "other") is None
+
+
+async def test_a_new_upload_under_the_same_name_forgets_the_clock(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")
+    assert _listed_clock(uploads) is None
+    fake_repl.tt.clock_log.clear()
+    assert (await _load(runner, uploads))["clock_hz"] is None and fake_repl.tt.clock_log == []
+
+
+async def test_a_clock_is_not_stored_for_a_design_replaced_while_it_loaded(runner, fake_repl, uploads, monkeypatch):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    real = designs.load_design
+
+    async def replaced_meanwhile(*args, **kwargs):
+        out = await real(*args, **kwargs)
+        designs.store_upload(uploads, "my_upload", UP_BYTES + b"a new design")
+        return out
+
+    monkeypatch.setattr(designs, "load_design", replaced_meanwhile)
+    await _load(runner, uploads, 10_000_000)
+    assert _listed_clock(uploads) is None  # the clock was for the design that is gone
+
+
+
+
+
+
+
+
+
+
+
+
+async def test_demos_and_library_designs_get_the_clock_they_were_given_and_never_a_stored_one(
+    runner, fake_repl, uploads, lib
+):
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    for name in ("tt_um_demo_a", id):  # uploads that have these names (put there by hand) have a clock
+        designs.store_upload(uploads, name, PRE)
+        designs.write_clock(uploads, name, 7)
+    for name in ("tt_um_demo_a", id):
+        assert (await _load(runner, uploads, name=name, library_dir=lib))["clock_hz"] is None
+        assert (await _load(runner, uploads, 3000, name=name, library_dir=lib))["clock_hz"] == 3000
+    assert fake_repl.tt.clock_log == [3000, 3000]
+    assert designs.read_clock(uploads, "tt_um_demo_a") == 7  # kept for the upload, which is not what was loaded
+    listing, _ = designs._listing(DEMOS, uploads, lib)
+    assert {d["name"]: d["clock_hz"] for d in listing}["tt_um_demo_a"] == 1000  # from index.json
+
+
+def test_the_clock_limit_is_what_the_pwm_clock_can_make():
+    assert (designs.CLOCK_HZ_MIN, designs.CLOCK_HZ_MAX) == (1, 125_000_000)
+
+
+async def test_a_clock_above_the_limit_is_refused_before_the_board_is_touched(runner, fake_repl, uploads):
+    for hz in (125_000_001, 200_000_000, -1):
+        with pytest.raises(ValidationError):
+            await _load(runner, uploads, hz, name="tt_um_demo_a")
+    assert fake_repl.transcript == b""
+    assert (await _load(runner, uploads, 125_000_000, name="tt_um_demo_a"))["clock_hz"] == 125_000_000
+
+
+# -- a clock the SDK did not set is an error --
+async def test_a_clock_the_sdk_did_not_set_is_an_error_that_says_what_runs(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 1_000_000)
+    fake_repl.tt.clock_ignored = True
+    with pytest.raises(designs.ClockNotSet) as ei:
+        await _load(runner, uploads, 20_000_000)
+    assert isinstance(ei.value, ReplError)  # so the server answers 502 with the detail
+    detail = ei.value.detail
+    assert "asked for 20000000 Hz" in detail and "the SDK reports 1000000 Hz" in detail
+    assert "my_upload is loaded" in detail
+    assert _listed_clock(uploads) == 1_000_000  # the clock that was not set is not kept
+
+
+async def test_after_a_clock_error_the_design_is_loaded_and_the_next_load_works_without_a_power_cycle(
+    runner, fake_repl, uploads
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    fake_repl.tt.clock_ignored = True
+    with pytest.raises(designs.ClockNotSet):
+        await _load(runner, uploads, 20_000_000)
+    assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] == "my_upload"
+    assert fake_repl.loaded[-1][1] == UP_BYTES and fake_repl._globals["_fo_buf"] is None
+    fake_repl.tt.clock_ignored = False
+    assert (await _load(runner, uploads, 20_000_000))["clock_hz"] == 20_000_000
+    assert fake_repl.tt.clock_hz == 20_000_000 and _listed_clock(uploads) == 20_000_000
+
+
+async def test_a_clock_call_that_raises_is_an_error_naming_the_exception(runner, fake_repl, uploads):
+    fake_repl.tt.clock_raises = AttributeError("'NoneType' object has no attribute 'freq'")
+    with pytest.raises(designs.ClockNotSet) as ei:
+        await _load(runner, uploads, 20_000_000, name="tt_um_demo_a")
+    assert "AttributeError" in ei.value.detail and "20000000 Hz" in ei.value.detail
+    assert (await designs.list_designs(runner, DEMOS, uploads))["enabled"] == "tt_um_demo_a"
+
+
+async def test_ui_in_is_still_driven_when_only_the_clock_failed(runner, fake_repl, uploads, lib):
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    fake_repl.tt.clock_ignored = True
+    with pytest.raises(designs.ClockNotSet):
+        await _load(runner, uploads, 20_000_000, name=id, library_dir=lib, ui_in=1, ui_in_mask=1)
+    assert fake_repl._globals["_fo_ui_driven"] == [0]  # the load succeeded: the board's state says what it is
+
+
+def test_the_tolerance_is_one_and_a_half_percent_and_at_least_one_hz():
+    ok = designs.clock_matches
+    assert ok(100, 100) and ok(100, 101) and not ok(100, 102) and ok(0, 0) and not ok(0, 2)
+    assert ok(25_175_000, 25_175_000 * 1.0149) and not ok(25_175_000, 25_175_000 * 1.0151)
+    assert ok(25_175_000, 25_250_000)  # what the SDK makes of the VGA clock (101 MHz / 4): 0.30 % off
+
+
+async def test_a_clock_the_dividers_round_a_little_is_not_an_error(runner, fake_repl, uploads):
+    fake_repl.tt.clock_rounding = lambda hz: round(hz * 1.014)
+    out = await _load(runner, uploads, 25_175_000, name="tt_um_demo_a")
+    assert out["clock_hz"] == 25_175_000  # the clock asked for: what the answer and the store say
+    fake_repl.tt.clock_rounding = lambda hz: round(hz * 1.016)
+    with pytest.raises(designs.ClockNotSet) as ei:
+        await _load(runner, uploads, 25_175_000, name="tt_um_demo_a")
+    assert "25175000 Hz" in ei.value.detail and "25577800 Hz" in ei.value.detail
+
+
+async def test_a_pio_clock_below_3_hz_is_not_read_back():
+    """The SDK gives no measurement of the PIO clock (auto_clocking_freq is the value it was started with), so
+    there is nothing to compare: below 3 Hz the daemon does not claim a check it cannot make."""
+    steps = designs._load_steps("x", PRE, 2)
+    assert "clock_project_PWM(2)" in steps[-1] and "auto_clocking_freq" not in steps[-1]
+    assert "auto_clocking_freq" in designs._load_steps("x", PRE, 3)[-1]
+
+
+async def test_a_clock_below_3_hz_is_loaded_and_not_an_error(runner, fake_repl, uploads):
+    fake_repl.tt.clock_ignored = True  # nothing could tell
+    assert (await _load(runner, uploads, 2, name="tt_um_demo_a"))["clock_hz"] == 2
+
+
+def test_no_clock_asked_no_clock_read():
+    steps = designs._load_steps("x", PRE, None)
+    assert "clock_project_PWM" not in steps[-1] and "auto_clocking_freq" not in steps[-1]
+
+
+async def test_a_board_that_does_not_say_what_clock_runs_is_an_error():
+    said = 'released={"released": [], "inputs": []}\r\nenabled\r\n'
+    with pytest.raises(ReplError, match="clock"):
+        await designs.load_design(_Says(said), "x", D, 1000)
+    ok = said.replace("enabled", 'clock={"error": null, "actual": 1000}\r\nenabled')
+    assert (await designs.load_design(_Says(ok), "x", D, 1000))["released"] == []
+    for bad in ('clock={"error": null, "actual": "1000"}', 'clock={"error": null}', "clock=[1000]",
+                'clock={"error": null, "actual": true}'):  # fmt: skip
+        with pytest.raises(ReplError, match="clock"):
+            await designs.load_design(_Says(said.replace("enabled", bad + "\r\nenabled")), "x", D, 1000)
+
+
+def test_every_clock_the_sdk_makes_by_its_own_rounding_is_within_the_tolerance():
+    """The SDK's own arithmetic (tests/fakerepl.py copies `_get_best_rp2040_freq` and MicroPython's PWM). Above
+    68 MHz the system clock is twice the clock, rounded down to a 2 MHz step: up to (f - 68 MHz) / f below it,
+    1/69 = 1.449 % at the worst. Below that the SDK's search finds a divisor within 0.8 %."""
+    rng = random.Random(1)
+    freqs = [*range(68_000_000, 70_000_000, 997), *range(3, 3000), 25_175_000, 68_900_000, 125_000_000,
+             *(rng.randrange(3, 125_000_001) for _ in range(20_000))]  # fmt: skip
+    worst = max(abs(sdk_pwm_clock(f) - f) / f for f in freqs)
+    assert 0.014 < worst <= 1 / 69 + 1e-9 < designs.CLOCK_TOLERANCE_REL  # the sweep does find the worst case
+    assert [f for f in freqs if not designs.clock_matches(f, sdk_pwm_clock(f))] == []
+    assert sdk_pwm_clock(25_175_000) == 25_250_000 and sdk_pwm_clock(68_900_000) == 68_000_000
+
+
+async def test_a_clock_the_sdk_sets_as_well_as_it_can_is_not_an_error_and_the_answer_says_what_runs(
+    runner, fake_repl, uploads
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    out = await _load(runner, uploads, 68_900_000)  # the SDK's system clock steps by 2 MHz: 68 MHz runs
+    assert (out["clock_hz"], out["clock_hz_actual"]) == (68_900_000, 68_000_000)
+    assert _listed_clock(uploads) == 68_900_000  # the one asked for is what is kept
+    assert (await _load(runner, uploads))["clock_hz_actual"] == 68_000_000
+
+
+async def test_clock_hz_actual_is_null_when_no_clock_was_asked_for_or_none_can_be_read(runner, fake_repl, uploads):
+    assert (await _load(runner, uploads, name="tt_um_demo_a"))["clock_hz_actual"] is None
+    assert (await _load(runner, uploads, 2, name="tt_um_demo_a"))["clock_hz_actual"] is None  # a PIO clock
+    assert (await _load(runner, uploads, 1000, name="tt_um_demo_a"))["clock_hz_actual"] == 1000
+
+
+# -- a clock that could not be kept, or removed (review of issue 30) --
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# -- three things mutation testing showed the tests did not hold (review of issue 30) --
+def test_an_upload_and_its_clock_are_read_under_the_stores_lock(uploads):
+    """`_read_design` takes the lock a store holds, so the bytes and the clock it returns are one upload's, never a
+    new upload's bytes with the old one's clock (or the reverse)."""
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    done = threading.Event()
+
+    def read():
+        designs._read_design(DEMOS, uploads, "my_upload")
+        done.set()
+
+    with designs._STORE_LOCK:
+        t = threading.Thread(target=read)
+        t.start()
+        assert not done.wait(0.3)  # held up by the store's lock
+    assert done.wait(5)
+    t.join()
+
+
+
+
+def test_the_listing_reads_the_clock_of_uploads_only(uploads, lib, monkeypatch):
+    """A listed demo or library entry never has a clock of this kind, so its name's file is not read. (The listing
+    would be the same if it were read: this holds that the Pi does not read a file per name for nothing.)"""
+    id, sha, data = ENTRIES[1]
+    library.store(lib, id, sha, data, 1 << 20)
+    for name in ("tt_um_demo_a", id, "my_upload"):
+        designs.store_upload(uploads, name, PRE)
+    read = []
+    real = designs.read_clock
+    monkeypatch.setattr(designs, "read_clock", lambda d, n: read.append(n) or real(d, n))
+    designs._listing(DEMOS, uploads, lib)
+    assert read == ["my_upload"]
+
+
+async def test_the_clocks_are_in_the_daemons_memory_and_no_file_is_made(runner, fake_repl, uploads):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+    assert sorted(p.name for p in uploads.iterdir()) == ["my_upload.bin"]
+    assert _listed_clock(uploads) == 10_000_000
+
+
+def test_an_upload_removed_to_make_room_takes_its_clock_with_it(uploads):
+    for i, name in enumerate(("up_old", "up_mid", "up_new")):
+        designs.store_upload(uploads, name, PRE + bytes([i]), keep=4)
+        os.utime(uploads / f"{name}.bin", (1000 + i, 1000 + i))
+        designs.write_clock(uploads, name, 1000 * (i + 1))
+    assert designs.store_upload(uploads, "up_newest", PRE, keep=2) == ["up_old", "up_mid"]
+    assert [designs.read_clock(uploads, n) for n in ("up_old", "up_mid", "up_new")] == [None, None, 3000]
+    designs.store_upload(uploads, "up_old", PRE)  # the name is used again: a new design, not the old one's clock
+    assert designs.read_clock(uploads, "up_old") is None
+
+
+async def test_an_upload_that_failed_to_replace_the_old_one_leaves_its_clock(
+    runner, fake_repl, uploads, monkeypatch
+):
+    designs.store_upload(uploads, "my_upload", UP_BYTES)
+    await _load(runner, uploads, 10_000_000)
+
+    def fails(*a, **k):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(designs.os, "replace", fails)
+        with pytest.raises(OSError):
+            designs.store_upload(uploads, "my_upload", UP_BYTES + b"2")
+    assert (uploads / "my_upload.bin").read_bytes() == UP_BYTES  # the old design is still the upload
+    assert _listed_clock(uploads) == 10_000_000  # and keeps its clock
+    assert (await _load(runner, uploads))["clock_hz"] == 10_000_000

@@ -18,7 +18,8 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   "vid_pid": str|null, "usb_serial": str|null, "chip": str|null},
   "kind": "fpga"|"other"|"unknown", "kind_reason": str, "clients": int,
   "idle_display": {"design": str, "state": str}|null,
-  "safe_start": {"state": str}|null,
+  "safe_start": {"state": str, "looked_s_ago": int|null,
+  "used_since_look": bool|null}|null,
   "uptime_s": int, "version": str}`. `vid_pid` is the board's USB
   `idVendor:idProduct` and `usb_serial` its USB serial number (the value on
   the board's label), both read from sysfs (`null` if the device is not a USB
@@ -65,9 +66,9 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
 
   | Route | Description |
   |-------|-------------|
-  | `GET /designs` | `{"enabled": str\|null, "library": {"max_bytes", "used_bytes"}, "designs": [{"name", "title", "author", "description", "docs_url", "repo_url", "clock_hz", "pinout", "source": "demo"\|"library"\|"upload"}, ...]}` — every demo whose `.bin` is on the Pi, with its metadata from `index.json`, every library entry kept here and every upload; a library entry has an upload's placeholders (`""`, `clock_hz` null, `pinout` `{}`) plus `size`, since its metadata is in the site's index; `enabled` is what the board's SDK says is loaded (`null` when the SDK is not running) |
-  | `POST /designs/{name}/enable` | body `{"clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int}`, every key optional (see "Driving `ui_in`" below) → `{"enabled": name, "clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int, "ui_in_driven": [int], "ui_in_held": [int], "ui_in_inputs": [int], "released": [int]}`; if the board's SDK is not running, does what the Commander does in that case (a soft reset from the friendly REPL: Ctrl-C twice, Ctrl-B, Ctrl-D, which runs the board's own `main.py`), then sends the bitstream and loads it; bounded to a 25 s overall REPL deadline (below the site proxy's own 30 s/45 s read timeouts, so a stuck load still gets a clean 502 from this daemon instead of the client seeing a raw connection reset); loading a library entry refreshes its LRU time |
-  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400); removes the oldest uploads first so at most 16 remain |
+  | `GET /designs` | `{"enabled": str\|null, "library": {"max_bytes", "used_bytes"}, "designs": [{"name", "title", "author", "description", "docs_url", "repo_url", "clock_hz", "pinout", "source": "demo"\|"library"\|"upload"}, ...]}` — every demo whose `.bin` is on the Pi, with its metadata from `index.json`, every library entry kept here and every upload; a library entry has an upload's placeholders (`""`, `clock_hz` null, `pinout` `{}`) plus `size`, since its metadata is in the site's index; an upload's `clock_hz` is the clock it was last loaded with successfully, kept on the Pi (below), and null when none was ever given (a demo's is from `index.json`); `enabled` is what the board's SDK says is loaded (`null` when the SDK is not running) |
+  | `POST /designs/{name}/enable` | body `{"clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int}`, every key optional (see "Driving `ui_in`" below) → `{"enabled": name, "clock_hz": int\|null, "clock_hz_actual": int\|null, "ui_in": int\|null, "ui_in_mask": int, "ui_in_driven": [int], "ui_in_held": [int], "ui_in_inputs": [int], "released": [int]}`; if the board's SDK is not running, does what the Commander does in that case (a soft reset from the friendly REPL: Ctrl-C twice, Ctrl-B, Ctrl-D, which runs the board's own `main.py`), then sends the bitstream and loads it; bounded to a 25 s overall REPL deadline (below the site proxy's own 30 s/45 s read timeouts, so a stuck load still gets a clean 502 from this daemon instead of the client seeing a raw connection reset); loading a library entry refreshes its LRU time; `clock_hz` is 1 to 125000000 (the most the SDK's PWM clock can make, else 400 before the board is touched); an upload loaded without `clock_hz` runs at the clock it was last loaded with, and the answer's `clock_hz` is the one used (null: none was given, so what the SDK leaves: 100 Hz, or the clock of the design's section in the board's `config.ini` when it has one, as `tt_um_factory_test` has, at 10 Hz, or none when the section has no `clock_frequency`); a demo or a library entry gets only the clock in the body; `clock_hz_actual` is the clock the SDK reports after setting it, read back (the SDK picks a system clock in steps, so it can be up to 1.5 % lower or 0.8 % higher: 68.9 MHz runs at 68 MHz, 25.175 MHz at 25.25 MHz), null when no clock was asked for or below 3 Hz, where the SDK gives no read-back; when the SDK did not set the clock that was asked for (the report differs by more than 1.5 % or 1 Hz, or the call raised) the answer is `502 {"error": "clock not set", "detail": "asked for N Hz, the SDK did not set it: the SDK reports M Hz. NAME is loaded"}`: the design is loaded and `enabled` names it, nothing is stored, and the next load works without a power cycle |
+  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400); removes the oldest uploads first so at most 16 remain; an upload under a name already used is a new design, and the clock the old one was loaded with is forgotten (as it is for an upload removed to make room) |
   | `GET /library` | `{"max_bytes", "used_bytes", "entries": [{"id", "bin_sha256", "bin_bytes", "used_at"}, ...]}`; never asks the board |
   | `POST /library/{id}` | multipart form (`meta`: `{"id", "bin_sha256", "bin_bytes"}`, at most 4 KiB; `file`, at most 256 KiB) → `201`, or `200` when the same `bin_sha256` is already kept, `{"id", "bin_bytes", "bin_sha256", "evicted": [str, ...], "hides_upload": bool}`; checks the meta's keys and types, that `meta.id` is `{id}`, that `{id}` is not a demo's or `idle_display` (409), and the file's size, SHA-256, size cap and preamble (400); the board is not involved |
 
@@ -87,7 +88,12 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   bitstream set (`index.json` + `<name>.bin` files). `--uploads-dir` (default
   `/var/lib/fpgas-tt/uploads`, the service's `StateDirectory`) keeps uploads;
   on the fleet's Pis that is lost at a reboot, like everything else a visitor
-  leaves on a Pi.
+  leaves on a Pi. The clock an upload was last
+  loaded with successfully is kept in the daemon's memory, never in a file and
+  never on the demo board, and only for the upload file that was loaded: a new
+  upload of the name, or one removed to make room, has none, and an upload that
+  failed to replace the old one leaves the old design and its clock. A restart of
+  the daemon without a reboot of the Pi forgets the clocks and keeps the uploads.
 - **The VGA library** (`library.py`) is a cache of prebuilt bitstreams of Tiny
   Tapeout VGA designs, pushed by the
   [site](https://github.com/fpgas-online/fpgas.online-site) with
@@ -235,10 +241,12 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   with `ui_in[0]` high the factory test drives its counter onto `uio`. The
   Pmod HAT makes one net of each of `ui_in[1:3]` and `uio[1:3]` (HAT JA2-4
   and JB2-4 are the same Pi GPIOs), so the RP2040 and the chip drive against
-  each other there. Once each time the board is opened (the daemon's start,
+  each other there. When the board is opened (the daemon's start,
   which follows every boot check, and a board that comes back after it was
-  unplugged, reset or power-cycled), after 30 quiet seconds, and only when
-  nobody is using it, the daemon stops the project clock (its pin
+  unplugged, reset or power-cycled), after 30 quiet seconds, and after each
+  visit (somebody used the board, and none has for the idle display's quiet
+  time, 60 s by default, with no client connected: one look, not a poll), and
+  only when nobody is using it, the daemon stops the project clock (its pin
   released), releases the RP2040's `uio` pins (`uio_oe_pico` 0) and drives
   `ui_in` to 0. It sets `ui_in`'s direction too, not only its value: the
   boot check's wiring test leaves the ui_in pins as inputs with no pull
@@ -250,13 +258,42 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   `ASIC_RP_CONTROL`); any other project or mode, a factory test that is not
   being clocked, an FPGA board and a board without the SDK are left alone,
   and a visitor who came first, or while it waited, has the board as they
-  found it. Nothing is written to a file on the board, and the daemon drives
-  none of the Pi's GPIOs; the state lasts until the board's SDK starts again
-  (a Commander that soft-resets the board). `/health` says what happened, in
+  found it for that opening of the board (it is looked at after it has left).
+  Nothing is written to a file on the board, and the daemon drives none of the
+  Pi's GPIOs; the state lasts until the board's SDK starts again (a Commander
+  or a visitor that soft-resets the board, which does not close the USB device:
+  hence the look after each visit; use directly on the Pi, with mpremote or the
+  serial device, does not pass through the daemon and is not seen). After a visit the
+  board is changed only when its clock and the `ui_in` pins the chip drives are
+  exactly what the SDK itself sets for the factory test on this board (the
+  `config.ini` section of that name, read through the SDK's `tt.user_config`; no
+  `clock_frequency` means a stopped clock, no `ui_in` means 0; a pin a DIP switch
+  holds high is not compared): a clock or inputs a visitor chose, which the
+  Commander does, are left as they are, and the state says both sets of values. A
+  board whose section has no factory test entry is read the same way, which is not
+  what SDK 2.0.4 does there (it uses the design's own `clock_hz` if it has one), so
+  such a board is left alone after a visit unless it happens to be at those values.
+  The same rule holds for the look that retries a failed one: it finishes what the
+  failed look began only because the board holds a marker in RAM, set just before the
+  first change to the look's use stamp and deleted when the state is safe (a soft
+  reset clears it; any use of the board ends its licence), and once the board has been used since a
+  failed first look, the next look is a visit's, with its quiet time. Each look
+  first interrupts a program left running at the prompt (Ctrl-C twice), as the idle
+  display's look does, and takes the reply from the line that starts with `safe=`, so
+  the Commander's `tt.uo_out=N` monitor lines (a timer on the board that keeps
+  running after a closed tab) are not mistaken for it; an exchange that fails because
+  of such a line is tried again after 5 s, three times, before the 10 minutes (the
+  count starts again when the board is opened again and after a success).
+  `/health` says what happened, in
   `safe_start.state`: `waiting`, `waiting: <why the board's kind is not
   known>`, `board not present`, `not a chip board`, `left: <why>`, `set:
   <what was changed>`, or `failed: <why>` (tried again after 10 minutes, or
-  when the board is opened again).
+  when the board is opened again), with `looked_s_ago` (the last look) and
+  `used_since_look`: true while a client is connected and after any use since the
+  last look (the serial websocket counts a connect and a disconnect as use), so the
+  state is not known to hold until the next one; null when there has been no look
+  for this opening of the board (a reopening alone does not make it true). When
+  clock, `ui_in` and `uio_oe_pico` are all 0 the state is `left: already safe`.
 - Until 2026-10 the daemon copied every demo and every upload to the board's
   `/bitstreams` and loaded from there. Boards from that time still hold those
   files; the daemon neither reads nor removes them.
@@ -298,7 +335,12 @@ the board.
    ```
 
    It answers with `"enabled": "my_design"` once the FPGA runs it, after a few
-   seconds. Send `{}` for a design that uses no clock from the board.
+   seconds. The clock is at most 125 MHz, and the daemon keeps it for this
+   upload: the next load, without a `clock_hz`, uses it again. Send `{}` for a
+   design that uses no clock from the board (the SDK then leaves 100 Hz, or the
+   clock in the board's `config.ini` for a design of that name). If the SDK does
+   not set the clock, the answer is a 502 `clock not set` that says what was asked
+   and what the SDK reports; the design is loaded all the same.
 
 The design is also in the list on the board's page, until the Pi restarts.
 Any other answer names what went wrong (the table of routes, above).

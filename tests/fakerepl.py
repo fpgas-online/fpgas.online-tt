@@ -83,9 +83,10 @@ class FakeBitStream:
 class FakeShuttle:
     """tt.shuttle: BitStreamIndex-like over the fake /bitstreams dir."""
 
-    def __init__(self, fos: _FakeOs, loader=None) -> None:
+    def __init__(self, fos: _FakeOs, loader=None, tt=None) -> None:
         self._fos = fos
         self._loader = loader
+        self._tt = tt
         self._design_index = None
         self.enabled = None
         self.enable_log: list[str] = []
@@ -95,6 +96,11 @@ class FakeShuttle:
         self.enable_log.append(design.name)
         if self._loader is not None:
             self._loader.spi_transferPIO(design.file)
+        if self._tt is not None:
+            # The SDK's apply_user_config, in the usual modes: the design's clock (BitStream's default is 100)
+            # is applied after the transfer, so a load without a clock_hz leaves 100 Hz (a design with a section of
+            # its own name in the board's config.ini gets that section's clock_frequency, or none: not modelled).
+            self._tt.apply_clock(design.clock_hz)
         return True
 
     @property
@@ -182,6 +188,61 @@ class FakePort:
         self.value = value
 
 
+def sdk_best_rp2040_freq(freq: int, max_rp2040_freq: int = 133_000_000) -> int:
+    """`DemoBoard._get_best_rp2040_freq` of SDK 3.1.0 (the boards run 3.1.1, whose demoboard.py is the same),
+    line by line: the RP system clock the SDK picks for a PWM clock of `freq`. Python floats are doubles where
+    MicroPython's are singles: over the whole range 470 of 125 million clocks differ between the two, and none
+    changes the verdict of the tolerance."""
+    if freq > max_rp2040_freq // 2:
+        raise ValueError("Requested frequency too high")
+    if freq <= 48_000_000 // (2**24 - 1):
+        raise ValueError("Requested frequency too low")
+    best_freq, best_fracdiv = 0, 2000000000
+    rp2040_freq = min(max_rp2040_freq, freq * (2**24 - 1))
+    if rp2040_freq > 136_000_000:
+        rp2040_freq = (rp2040_freq // 2_000_000) * 2_000_000
+    else:
+        rp2040_freq = (rp2040_freq // 1_000_000) * 1_000_000
+    while rp2040_freq >= 48_000_000 and rp2040_freq >= 1.9 * freq:
+        next_rp2040_freq = rp2040_freq - 1_000_000
+        if next_rp2040_freq > 136_000_000:
+            next_rp2040_freq = rp2040_freq - 2_000_000
+        pwm_divisor = max((rp2040_freq // (2 * freq)) * 2, 2)
+        if abs(int(rp2040_freq / pwm_divisor + 0.5) - freq) > abs(int(rp2040_freq / (pwm_divisor + 2) + 0.5) - freq):
+            pwm_divisor += 2
+        fracdiv = abs(rp2040_freq / freq - pwm_divisor)
+        if freq == rp2040_freq // pwm_divisor:
+            return rp2040_freq
+        elif fracdiv < best_fracdiv:
+            best_fracdiv, best_freq = fracdiv, rp2040_freq
+        rp2040_freq = next_rp2040_freq
+    return best_freq
+
+
+def sdk_pwm_clock(hz: int) -> int:
+    """The clock `tt.auto_clocking_freq` reads after `clock_project_PWM(hz)` on the RP2350 with SDK 3.1.0: the system
+    clock `_get_best_rp2040_freq` picks (twice `hz` when that is above 133 MHz), and MicroPython's `machine.PWM`
+    (machine_pwm.c, 16 steps of divider, an integer `top`) rounding `hz` to what that clock can make. Raises
+    ValueError where the SDK would only log "Could not set project clock PWM"."""
+    top_sys = 133_000_000
+    if hz * 2 > top_sys and hz * 2 <= 250_000_000:
+        top_sys = hz * 2
+    src = sdk_best_rp2040_freq(hz, top_sys)
+    if (src + hz // 2) // hz < 65534:
+        div, top = 16, (src + hz // 2) // hz - 1
+    else:
+        x = 65534 * hz
+        div = (16 * src + x - 1) // x
+        y = div * hz
+        top = (16 * src + y // 2) // y - 1
+    if div < 16 or div >= 4096:
+        raise ValueError("PWM cannot make this frequency")
+    z = div * (top + 1)
+    return (16 * src + z // 2) // z
+
+
+# The most the SDK's PWM clock makes: it needs twice the frequency as the RP system clock, which stops at 250 MHz.
+PWM_MAX_HZ = 125_000_000
 PIN_IN, PIN_OUT, PULL_DOWN = 0, 1, 2  # machine.Pin's constants, as far as the daemon uses them
 
 
@@ -260,10 +321,47 @@ class FakeUiPort:
         self._tt.ui_out = v & 0xFF
 
 
+class FakeProjectConfig:
+    """`UserProjectConfig` of the SDK (ttboard/config/user_config.py, the same in 2.0.4 and 3.1.1): the keys of a
+    config.ini section, `has(key)` and one attribute per key, None when the section has none."""
+
+    opts = ("mode", "start_in_reset", "ui_in", "uio_oe_pico", "uio_in", "clock_frequency", "rp_clock_frequency")
+
+    def __init__(self, section: dict) -> None:
+        for opt in self.opts:
+            setattr(self, opt, section.get(opt))
+
+    def has(self, name: str) -> bool:
+        return getattr(self, name, None) is not None
+
+
+class FakeUserConfig:
+    """`tt.user_config`: the sections of the board's config.ini, as the SDK parsed them at its start. The
+    factory test's has `clock_frequency = 10` and `ui_in = 1` (the SDK's default config.ini)."""
+
+    def __init__(self) -> None:
+        self.sections: dict[str, dict] = {"tt_um_factory_test": {"clock_frequency": 10, "ui_in": 1}}
+
+    def has_project(self, name: str) -> bool:
+        return name in self.sections
+
+    def project(self, name: str) -> FakeProjectConfig:
+        return FakeProjectConfig(self.sections[name])
+
+
 class FakeTT:
     def __init__(self, fos: _FakeOs, loader=None) -> None:
-        self.shuttle = FakeShuttle(fos, loader)
-        self.clock_log: list[int] = []
+        self.shuttle = FakeShuttle(fos, loader, self)
+        self.user_config = FakeUserConfig()
+        self.clock_log: list[int] = []  # every clock_project_PWM call the daemon's code made
+        # How the SDK's clock_project_PWM can go wrong (SDK 3.1.0, demoboard.py). `clock_ignored`: the call logs
+        # an error and goes on, leaving the old clock (above 125 MHz it does this by itself, see PWM_MAX_HZ).
+        # `clock_raises`: the daemon's own call raises (the SDK's `_clock_pwm` is None after a failure,
+        # and `.freq()` is then an AttributeError).
+        # `clock_rounding`: the clock the divider really makes of the one asked for.
+        self.clock_ignored = False
+        self.clock_raises: Exception | None = None
+        self.clock_rounding = sdk_pwm_clock  # the clock the SDK really makes of the one asked for
         # What a chip board's SDK has besides (DemoBoard in SDK 2.0.4): its mode, its ports, its project clock.
         self.mode_str = "ASIC_RP_CONTROL"
         self.ui_out = 0  # the RP2040's output register for the ui_in pins
@@ -305,9 +403,26 @@ class FakeTT:
         """SIO GPIO_OE, as far as the ui_in GPIOs go."""
         return sum(1 << self.ui_pin(k).gpio_num for k in range(8) if self.ui_pin(k).hw_mode == PIN_OUT)
 
+    def apply_clock(self, hz: int) -> None:
+        """What the SDK does for a clock: a PIO clock below 3 Hz, else the PWM, which leaves the old clock when it
+        cannot make this one."""
+        if self.clock_ignored or hz > PWM_MAX_HZ:
+            return
+        if hz <= 0:  # the SDK stops the clock
+            self.clock_hz = 0
+        elif hz < 3:  # a PIO clock
+            self.clock_hz = hz
+        else:
+            try:
+                self.clock_hz = self.clock_rounding(hz)
+            except ValueError:  # the SDK logs "Could not set project clock PWM" and goes on
+                pass
+
     def clock_project_PWM(self, hz: int):
         self.clock_log.append(hz)
-        self.clock_hz = hz
+        if self.clock_raises is not None:
+            raise self.clock_raises
+        self.apply_clock(hz)
 
     def clock_project_stop(self):
         self.clock_hz = 0
@@ -334,6 +449,10 @@ class FakeRepl:
     echo_junk: bytes = b""  # bytes "someone else" injects after the banner (interference tests)
     raw_preamble: bytes = DEFAULT_RAW_PREAMBLE  # pre-banner echo a real board sends; tests may override/blow it up
     transcript: bytearray = field(default_factory=bytearray)
+    # The Commander's monitor of uo_out is a timer on the board that prints `tt.uo_out=N` lines, at any moment,
+    # also while a snippet's reply is being written. `monitor`: {where: runs left}, where in "before_ok" (a line
+    # ahead of the raw REPL's OK), "in_stdout" (inside the snippet's output), "in_stderr" (between its two ends).
+    monitor: dict = field(default_factory=dict)
     chip: str = "rp2350"  # "rp2040" or "rp2350": which SIO and SYSINFO registers the board has
 
     def __post_init__(self) -> None:
@@ -471,7 +590,16 @@ class FakeRepl:
                 code, buf = buf.split(b"\x04", 1)
                 code = code.replace(b"\r", b"")
                 out, err = self._run(code.decode("utf-8", "replace"))
-                await self._write(b"OK" + out.encode() + b"\x04" + err.encode() + b"\x04>")
+                noise = {}
+                for where in ("before_ok", "in_stdout", "in_stderr"):
+                    if self.monitor.get(where, 0) > 0:
+                        self.monitor[where] -= 1
+                        noise[where] = b"tt.uo_out=12\r\n"
+                await self._write(
+                    noise.get("before_ok", b"") + b"OK" + noise.get("in_stdout", b"") + out.encode()
+                    + noise.get("in_stdout", b"") + b"\x04"
+                    + noise.get("in_stderr", b"") + err.encode() + b"\x04>"
+                )  # fmt: skip
 
     def soft_reset(self) -> tuple[str, str]:
         """A fresh interpreter: only what the firmware provides survives (here: the sandboxed os and open, and

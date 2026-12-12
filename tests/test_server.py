@@ -339,8 +339,9 @@ async def test_designs_list_enable_and_upload_flow_never_changes_a_file_on_the_b
 
     resp = await fpga_client.post("/designs/tt_um_demo_a/enable", json={"clock_hz": 100})
     assert resp.status == 200
-    assert await resp.json() == {"enabled": "tt_um_demo_a", "clock_hz": 100, "ui_in": None, "ui_in_mask": 0,
-                                 "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": [], "released": []}
+    assert await resp.json() == {"enabled": "tt_um_demo_a", "clock_hz": 100, "clock_hz_actual": 100, "ui_in": None,
+                                 "ui_in_mask": 0, "ui_in_driven": [], "ui_in_held": [], "ui_in_inputs": [],
+                                 "released": []}
     assert (await fpga_client.post("/designs/nope/enable")).status == 404
     assert (await fpga_client.post("/designs/custom/enable")).status == 404  # on the board only: not a design
 
@@ -520,7 +521,7 @@ async def test_enable_rejects_non_matching_name_before_touching_repl(fpga_client
 
 @pytest.mark.parametrize(
     "clock_hz",
-    [True, "100", 0, -1, 200_000_001, 3.5],
+    [True, "100", 0, -1, 125_000_001, 200_000_000, 3.5],
 )
 async def test_enable_rejects_invalid_clock_hz(fpga_client, clock_hz):
     resp = await fpga_client.post("/designs/some_name/enable", json={"clock_hz": clock_hz})
@@ -819,7 +820,7 @@ async def test_enable_body_ui_in_rules(fpga_client, fake_repl, tmp_path, body, s
         assert fake_repl.transcript == b""  # refused before the board was asked
         return
     ui_in, mask = body.get("ui_in"), body.get("ui_in_mask", 0)
-    assert got == {"enabled": LIB_ID, "clock_hz": None, "ui_in": ui_in, "ui_in_mask": mask,
+    assert got == {"enabled": LIB_ID, "clock_hz": None, "clock_hz_actual": None, "ui_in": ui_in, "ui_in_mask": mask,
                    "ui_in_driven": [0] if mask else [], "ui_in_held": [],
                    "ui_in_inputs": [i for i in range(8) if not mask >> i & 1], "released": []}  # fmt: skip
 
@@ -856,3 +857,40 @@ async def test_the_readmes_commands_load_a_design_of_your_own(fpga_client, fake_
     assert answers[0] == {"name": "my_design", "size": len(bitstream), "evicted": []}
     assert (answers[1]["enabled"], answers[1]["clock_hz"]) == ("my_design", 10000000)
     assert fake_repl.loaded[-1][1] == bitstream and board_tree(fake_repl) == before
+
+
+async def _upload(client, name="my_design"):
+    form = aiohttp.FormData()
+    form.add_field("name", name)
+    form.add_field("file", ICE40_PREAMBLE + b"\x01" * 100, filename=f"{name}.bin")
+    assert (await client.post("/bitstream", data=form)).status == 201
+
+
+async def _listed_clock(client, name="my_design"):
+    body = await (await client.get("/designs")).json()
+    return {d["name"]: d["clock_hz"] for d in body["designs"]}[name]
+
+
+async def test_an_upload_keeps_its_clock_for_the_next_run(fpga_client, fake_repl):
+    await _upload(fpga_client)
+    assert await _listed_clock(fpga_client) is None
+    resp = await fpga_client.post("/designs/my_design/enable", json={"clock_hz": 125_000_000})  # the most
+    assert resp.status == 200 and (await resp.json())["clock_hz"] == 125_000_000
+    assert await _listed_clock(fpga_client) == 125_000_000
+    resp = await fpga_client.post("/designs/my_design/enable", json={})  # Run again: no clock in the body
+    assert (await resp.json())["clock_hz"] == 125_000_000
+    assert fake_repl.tt.clock_log == [125_000_000, 125_000_000]
+    await _upload(fpga_client)  # a new upload under the name is a new design
+    assert await _listed_clock(fpga_client) is None
+
+
+async def test_a_clock_the_sdk_did_not_set_is_a_502_that_says_what_runs(fpga_client, fake_repl):
+    await _upload(fpga_client)
+    fake_repl.tt.clock_ignored = True
+    resp = await fpga_client.post("/designs/my_design/enable", json={"clock_hz": 20_000_000})
+    body = await resp.json()
+    assert resp.status == 502 and body["error"] == "clock not set"  # not "REPL task failed": the design runs
+    assert "asked for 20000000 Hz" in body["detail"] and "my_design is loaded" in body["detail"]
+    assert "the SDK reports no clock" in body["detail"]
+    assert await _listed_clock(fpga_client) is None
+    assert (await (await fpga_client.get("/designs")).json())["enabled"] == "my_design"
