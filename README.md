@@ -41,10 +41,7 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   gives `kind: fpga`, anything else (a Tiny Tapeout chip) gives `other`. Until the report says
   it, the kind is `unknown`: no boot check yet this boot, a board plugged in
   since, or a check that found the board and could not read it (its own reason
-  is passed on in `kind_reason`). The report's `variant` is not asked, because
-  the check calls every Raspberry Pi USB device `tt-fpga` before reading it
-  ([fpgas.online-test-designs issue #124](https://github.com/fpgas-online/fpgas.online-test-designs/issues/124));
-  once that is fixed the variant can be believed here. How the check's tests
+  is passed on in `kind_reason`). The report's `variant` is not asked. How the check's tests
   went does not change the kind. Both are read at each request, so a boot
   check that finishes after the daemon has started needs no restart (at boot
   `fpgas-verify.service` orders itself `Before=fpgas-tt.service`, in its own
@@ -67,7 +64,7 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   |-------|-------------|
   | `GET /designs` | `{"enabled": str\|null, "library": {"max_bytes", "used_bytes"}, "designs": [{"name", "title", "author", "description", "docs_url", "repo_url", "clock_hz", "pinout", "source": "demo"\|"library"\|"upload"}, ...]}` — every demo whose `.bin` is on the Pi, with its metadata from `index.json`, every library entry kept here and every upload; a library entry has an upload's placeholders (`""`, `clock_hz` null, `pinout` `{}`) plus `size`, since its metadata is in the site's index; `enabled` is what the board's SDK says is loaded (`null` when the SDK is not running) |
   | `POST /designs/{name}/enable` | body `{"clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int}`, every key optional (see "Driving `ui_in`" below) → `{"enabled": name, "clock_hz": int\|null, "ui_in": int\|null, "ui_in_mask": int, "ui_in_driven": [int], "ui_in_held": [int], "ui_in_inputs": [int], "released": [int]}`; if the board's SDK is not running, does what the Commander does in that case (a soft reset from the friendly REPL: Ctrl-C twice, Ctrl-B, Ctrl-D, which runs the board's own `main.py`), then sends the bitstream and loads it; bounded to a 25 s overall REPL deadline (below the site proxy's own 30 s/45 s read timeouts, so a stuck load still gets a clean 502 from this daemon instead of the client seeing a raw connection reset); loading a library entry refreshes its LRU time |
-  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400); removes the oldest uploads first so at most 16 remain |
+  | `POST /bitstream` | multipart form (`name`, `file`) → `201 {"name", "size", "evicted": [str, ...]}`; kept on the Pi, the board is not involved; rejects names that collide with a demo or a cached library entry (409), non-`[a-z0-9_]{1,40}` names, oversize (>256 KiB) or non-iCE40 files (400), and a request body over 320 KiB (413); removes the oldest uploads first so at most 16 remain |
   | `GET /library` | `{"max_bytes", "used_bytes", "entries": [{"id", "bin_sha256", "bin_bytes", "used_at"}, ...]}`; never asks the board |
   | `POST /library/{id}` | multipart form (`meta`: `{"id", "bin_sha256", "bin_bytes"}`, at most 4 KiB; `file`, at most 256 KiB) → `201`, or `200` when the same `bin_sha256` is already kept, `{"id", "bin_bytes", "bin_sha256", "evicted": [str, ...], "hides_upload": bool}`; checks the meta's keys and types, that `meta.id` is `{id}`, that `{id}` is not a demo's or `idle_display` (409), and the file's size, SHA-256, size cap and preamble (400); the board is not involved |
 
@@ -121,8 +118,9 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   window of microseconds), gets 404 or loads a hidden upload of the same
   name. An entry evicted between a push and an enable
   makes the enable answer 404, and the site may push again.
-- **Driving `ui_in`** (`designs.py`'s `RELEASE_CODE` and `DRIVE_CODE`). The
-  daemon never sets `tt.mode`, never stops the project clock and never uses
+- **Driving `ui_in`** (`designs.py`'s `RELEASE_CODE` and `DRIVE_CODE`). While it
+  loads or drives, the daemon never sets `tt.mode`, never stops the project
+  clock (the safe state of a chip board, below, does) and never uses
   the SDK's "MCU controls inputs" mode; it sets the `ui_in` pins directly.
   The enable body's `ui_in_mask` (0 to 255, default 0) names the bits to
   drive and `ui_in` (0 to 255, or null) their values: `ui_in` may have no
@@ -132,8 +130,9 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   daemon never fills them in. They are only for a VGA library entry: an
   enable of a demo or an upload whose body has either key, even null or 0,
   is refused with `400 ui_in is only for VGA library designs` before the
-  board is asked. The `ui_in` pins share nets with `uio` on the Welland HAT,
-  so only a mask the harness published may drive them.
+  board is asked. `ui_in[1:3]` share nets with `uio[1:3]` on the Welland HAT (HAT
+  JA2-4 and JB2-4, below), so only a mask the harness published may drive
+  the `ui_in` pins.
 
   | Pins | Condition | Steps |
   |------|-----------|-------|
@@ -161,8 +160,10 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   | `ui_in_held` | mask bits left as inputs because something held them high |
 
   A demo or upload load releases only the pins this daemon drove, so pins a
-  visitor set through the Commander are left alone; the idle display's own
-  load releases them too. A load refused for a damaged buffer leaves the
+  visitor set through the Commander are left alone. The idle display's own
+  load is the same: it releases only the pins the daemon drove (`idle.py` loads
+  it with no `library` flag, and in `designs.py`'s `_load_steps` only a
+  `library` load releases more). A load refused for a damaged buffer leaves the
   running design and its pins as they were; one whose release fails part way
   leaves the running design, and its name, as they were.
 - **The display of an FPGA board nobody is using is kept moving**
@@ -361,12 +362,14 @@ repo's tag ruleset, and must be pushed by a maintainer over SSH — the
 `v0.0` sits on the root commit. The workflow only creates the release object
 (if it does not yet exist) and uploads assets to it; it does not create tags.
 The [fpgas-online/apt](https://github.com/fpgas-online/apt) repo enumerates
-all releases (every 15 min, or on demand) and pulls any new
+all releases on a schedule or on demand (how often the schedule runs:
+[its README](https://github.com/fpgas-online/apt#pull-based-ingest-primary-path-secretless))
+and pulls any new
 `fpgas-online-tt_*.deb` asset into its pool, publishing it to
-<https://fpgas-online.github.io/apt>. No tokens are involved on this side.
+<https://apt.fpgas.online> (fpgas-online.github.io/apt only redirects there). No tokens are involved on this side.
 
 - `.github/workflows/ci.yml` — lint/test/test-bookworm/deb gates on every
-  push and PR. A green run on `main` is what triggers the release.
+  push to `main` and on every pull request. A green run on `main` is what triggers the release.
 - `.github/workflows/build-deb.yml` — triggered by `workflow_run` when CI
   completes successfully on `main` (checked out at the SHA CI validated,
   with full history); builds the deb and, on success, uploads it to the
