@@ -120,7 +120,7 @@ Part of the [fpgas.online](https://fpgas.online) platform. Design:
   makes the enable answer 404, and the site may push again.
 - **Driving `ui_in`** (`designs.py`'s `RELEASE_CODE` and `DRIVE_CODE`). While it
   loads or drives, the daemon never sets `tt.mode`, never stops the project
-  clock (the safe state of a chip board, below, does) and never uses
+  clock (only the safe state of a chip board, below, stops it) and never uses
   the SDK's "MCU controls inputs" mode; it sets the `ui_in` pins directly.
   The enable body's `ui_in_mask` (0 to 255, default 0) names the bits to
   drive and `ui_in` (0 to 255, or null) their values: `ui_in` may have no
